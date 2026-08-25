@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nebula Strike</title>
+<style>
+  :root { --cyan:#00f0ff; --magenta:#ff2bd6; --orange:#ff8a00; --violet:#8a4dff; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:#05030c; overflow:hidden; color:#e8f4ff;
+    font-family: "Avenir Next", "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  #game { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #hud { position:fixed; inset:0; pointer-events:none; user-select:none; }
+  #overlay { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    background: radial-gradient(ellipse at center, rgba(10,6,30,.55) 0%, rgba(3,2,10,.92) 100%);
+    cursor:pointer; z-index:10; }
+  #overlay.hidden { display:none; }
+  .screen { display:none; text-align:center; max-width: 720px; padding: 32px 40px; border:1px solid rgba(0,240,255,.25);
+    background: rgba(4,3,16,.55); backdrop-filter: blur(6px); box-shadow: 0 0 60px rgba(0,240,255,.08), inset 0 0 40px rgba(138,77,255,.08); }
+  .screen.active { display:block; }
+  h1 { margin:0 0 6px; font-size: 54px; letter-spacing: .22em; text-transform: uppercase; font-weight: 700;
+    background: linear-gradient(90deg, var(--cyan), #fff 40%, var(--magenta)); -webkit-background-clip:text; background-clip:text; color:transparent;
+    filter: drop-shadow(0 0 18px rgba(0,240,255,.45)); }
+  h2 { margin:0 0 18px; font-size: 28px; letter-spacing:.2em; text-transform:uppercase; color:var(--cyan); }
+  .sub { letter-spacing:.35em; text-transform:uppercase; font-size:12px; color:var(--magenta); margin-bottom:26px; }
+  .controls { display:grid; grid-template-columns: auto auto; gap: 6px 22px; justify-content:center; text-align:left;
+    font-size: 14px; letter-spacing:.08em; margin: 0 auto 26px; }
+  .controls b { color: var(--cyan); font-weight:600; text-transform:uppercase; }
+  .cta { font-size: 18px; letter-spacing:.3em; text-transform:uppercase; animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:.55} 50%{opacity:1} }
+  .stats { display:flex; gap:34px; justify-content:center; margin: 10px 0 26px; }
+  .stats div { font-size: 12px; letter-spacing:.3em; text-transform:uppercase; color:#9fb3c8; }
+  .stats span { display:block; font-size: 36px; color:#fff; letter-spacing:.05em; margin-top:4px; }
+  #err { position:fixed; left:12px; bottom:12px; max-width: 70vw; color:#ffb4c0; background: rgba(60,0,20,.85);
+    padding:10px 14px; font: 12px/1.4 Menlo, monospace; white-space:pre-wrap; display:none; z-index:50; }
+  #loading { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; letter-spacing:.4em;
+    text-transform:uppercase; color:var(--cyan); font-size:14px; z-index:5; pointer-events:none; }
+  .menu-btn { display:inline-block; margin-top:20px; padding:9px 26px; font-size:12px; letter-spacing:.32em;
+    text-transform:uppercase; color:var(--cyan); border:1px solid rgba(0,240,255,.4); cursor:pointer;
+    background:rgba(0,240,255,.05); transition:background .15s ease, box-shadow .15s ease; }
+  .menu-btn:hover { background:rgba(0,240,255,.14); box-shadow:0 0 18px rgba(0,240,255,.25); }
+  .menu-btn + .menu-btn { margin-left:14px; }
+  #scores-panel { display:none; }
+  #screen-start.show-scores #scores-panel { display:block; }
+  #screen-start.show-scores .controls, #screen-start.show-scores .cta,
+  #screen-start.show-scores #btn-scores { display:none; }
+  #scores-list { margin:14px auto 4px; max-width:430px; }
+  .score-row { display:grid; grid-template-columns: 30px 1fr 70px 62px 74px; gap:8px; padding:7px 10px;
+    font-size:13px; letter-spacing:.1em; text-align:right; border-bottom:1px solid rgba(0,240,255,.12); }
+  .score-row .rank { color:var(--magenta); text-align:left; }
+  .score-row .pts { color:#fff; font-weight:600; }
+  .score-row .lbl { color:#9fb3c8; font-size:10px; letter-spacing:.25em; text-transform:uppercase; }
+  .score-row.head { border-bottom:1px solid rgba(0,240,255,.35); }
+  .score-empty { color:#9fb3c8; letter-spacing:.25em; text-transform:uppercase; font-size:12px; padding:18px 0; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"></div>
+<div id="loading">Initializing Halcyon Station…</div>
+
+<div id="overlay">
+  <div class="screen" id="screen-start">
+    <h1>Nebula Strike</h1>
+    <div class="sub">Halcyon Station · Orbital Defense Protocol</div>
+    <div class="controls">
+      <b>W A S D</b><span>Move</span>
+      <b>Mouse</b><span>Look · LMB fire</span>
+      <b>Space</b><span>Jump · hold in air for JETPACK</span>
+      <b>Shift</b><span>Sprint · mid-air JET DASH</span>
+      <b>1 – 4 / Wheel</b><span>Blaster · Scatter · Plasma · Arc Rail (hold to charge)</span>
+      <b>E</b><span>Buy weapons &amp; ammo at wall stations</span>
+      <b>Esc</b><span>Pause</span>
+    </div>
+    <div class="cta">Click to launch</div>
+    <div class="menu-btn" id="btn-scores">High Scores</div>
+    <div id="scores-panel">
+      <div id="scores-list"></div>
+      <div class="menu-btn" id="btn-back">Back</div>
+    </div>
+  </div>
+  <div class="screen" id="screen-paused">
+    <h2>Paused</h2>
+    <div class="cta">Click to resume</div>
+    <div class="menu-btn" id="btn-quit">Quit to Menu</div>
+  </div>
+  <div class="screen" id="screen-dead">
+    <h2>Signal Lost</h2>
+    <div class="stats">
+      <div>Points<span id="stat-score">0</span></div>
+      <div>Kills<span id="stat-kills">0</span></div>
+      <div>Wave<span id="stat-wave">0</span></div>
+    </div>
+    <div class="cta">Click to redeploy</div>
+    <div class="menu-btn" id="btn-menu">Main Menu</div>
+  </div>
+</div>
+<div id="err"></div>
+
+<script>
+  window.addEventListener('error', (e) => {
+    const el = document.getElementById('err'); el.style.display = 'block';
+    el.textContent += (e.message || e.error) + (e.filename ? '\n  at ' + e.filename.split('/').pop() + ':' + e.lineno : '') + '\n';
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const el = document.getElementById('err'); el.style.display = 'block';
+    el.textContent += 'Promise: ' + (e.reason && (e.reason.stack || e.reason.message || e.reason)) + '\n';
+  });
+</script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
