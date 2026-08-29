@@ -14,6 +14,7 @@ import { createPickups } from './pickups.js';
 import { createPlayer } from './player.js';
 import { createEnemies } from './enemies.js';
 import { createWeapons } from './weapons.js';
+import { createStory } from './story.js';
 
 // ---------- renderer / scene / camera ----------
 const canvas = document.getElementById('game');
@@ -59,7 +60,7 @@ scene.add(fill);
 
 // ---------- shared context ----------
 const rand = createRandom(0xC0FFEE);
-const state = { score: 0, wave: 0, kills: 0, time: 0, phase: 'start', paused: false };
+const state = { score: 0, wave: 0, kills: 0, time: 0, phase: 'start', paused: false, mode: 'survival', lives: 3 };
 const events = createEvents();
 const input = createInput(canvas);
 const ctx = {
@@ -72,7 +73,7 @@ const ctx = {
   clamp, lerp, damp, smoothstep,
   tmp: createScratch(),
   PALETTE,
-  audio: null, particles: null, hud: null, sky: null, world: null, pickups: null, player: null, enemies: null, weapons: null,
+  audio: null, particles: null, hud: null, sky: null, world: null, pickups: null, player: null, enemies: null, weapons: null, story: null,
 };
 window.NS = ctx; // handy for debugging in the console
 
@@ -96,6 +97,7 @@ build('pickups', createPickups);
 build('player', createPlayer);
 build('enemies', createEnemies);
 build('weapons', createWeapons);
+build('story', createStory);
 
 // Aim the sun along the sky's sun direction.
 {
@@ -127,19 +129,31 @@ events.on('pickup', ({ type, value }) => {
 const overlay = document.getElementById('overlay');
 let nextWaveAt = Infinity;
 let deathAt = Infinity;
+let reviveAt = Infinity;                          // V13 story lives: pending auto-respawn
 
-function startGame() {
+function startGame(mode = 'survival') {
+  state.mode = mode;
+  state.lives = 3;                                // V13: story mode grants three lives per run
+  reviveAt = Infinity;
   state.score = 0; state.wave = 0; state.kills = 0; state.time = 0;
   state.phase = 'playing'; state.paused = false;
   runRecorded = false;
-  nextWaveAt = 3; deathAt = Infinity;
+  nextWaveAt = mode === 'story' ? Infinity : 3;   // story mode has no survival waves
+  deathAt = Infinity;
+  ctx.story?.abort?.();
   ctx.enemies.clear();
   ctx.weapons.reset();
+  // Spawn point per mode (world exposes defaultSpawn; the story spawn lives in world.story).
+  const w = ctx.world;
+  if (w.defaultSpawn) w.playerSpawn.copy(mode === 'story' && w.story ? w.story.spawn : w.defaultSpawn);
   ctx.player.reset();
   ctx.pickups.spawnInitial();
   ctx.hud.hideOverlays();
+  ctx.hud.setCompass?.(mode === 'story');         // compass stays story-only (points at story objectives)
+  ctx.hud.setMinimap?.(true);                     // V17: fog-of-war minimap runs in BOTH modes
   ctx.audio.setAmbient(true);
   events.emit('gameStart');
+  if (mode === 'story') ctx.story?.begin?.();
 }
 
 function startNextWave() {
@@ -149,6 +163,14 @@ function startNextWave() {
 }
 
 events.on('waveClear', () => { if (state.phase === 'playing') nextWaveAt = state.time + 6; });
+events.on('storyComplete', () => {
+  if (state.phase !== 'playing') return;
+  state.phase = 'victory';
+  ctx.audio.setJet(0);
+  ctx.audio.play?.('victory');
+  if (document.pointerLockElement) document.exitPointerLock();
+  ctx.hud.showVictory?.({ score: state.score, kills: state.kills, time: state.time });
+});
 events.on('playerDied', () => { deathAt = state.time + 1.6; });
 
 // Count overlay clicks that asked for pointer lock (not error events — the unadjustedMovement
@@ -170,6 +192,7 @@ function saveScores(list) {
 function recordRun() {
   if (runRecorded) return;
   runRecorded = true;
+  if (state.mode !== 'survival') return;              // the board tracks survival runs only
   if (state.score <= 0 && state.kills <= 0) return;   // don't board instant quits
   const list = loadScores();
   list.push({ score: state.score, kills: state.kills, wave: state.wave, date: Date.now() });
@@ -190,6 +213,9 @@ function renderScores() {
 // ---------- quit to menu (from pause or the death screen) ----------
 function quitToMenu() {
   recordRun();                                  // a quit run still counts (no-op if already recorded)
+  ctx.story?.abort?.();
+  ctx.hud.setCompass?.(false);
+  ctx.hud.setMinimap?.(false);
   state.phase = 'start';
   state.paused = false;
   nextWaveAt = Infinity; deathAt = Infinity;
@@ -219,14 +245,17 @@ overlay.addEventListener('click', () => {
     startScreen.classList.remove('show-scores');   // background click closes the scores view, not launch
     return;
   }
-  if (state.phase === 'start' || state.phase === 'dead') {
-    startGame();
+  if (state.phase === 'dead') {
+    startGame(state.mode);                      // redeploy the same mode
     lockAttempts++;
     requestLock();
+  } else if (state.phase === 'victory') {
+    quitToMenu();
   } else if (state.phase === 'playing' && state.paused) {
     lockAttempts++;
     requestLock();
   }
+  // phase 'start': the SURVIVAL / STORY buttons launch — a stray background click does nothing.
 });
 
 // Menu buttons live inside the clickable overlay — stop propagation so they don't launch/resume.
@@ -240,6 +269,16 @@ document.getElementById('btn-back').addEventListener('click', (e) => {
   document.getElementById('screen-start').classList.remove('show-scores');
 });
 document.getElementById('btn-quit').addEventListener('click', (e) => { e.stopPropagation(); quitToMenu(); });
+document.getElementById('btn-victory-menu').addEventListener('click', (e) => { e.stopPropagation(); quitToMenu(); });
+for (const [id, mode] of [['btn-survival', 'survival'], ['btn-story', 'story']]) {
+  document.getElementById(id).addEventListener('click', (e) => {
+    e.stopPropagation();
+    ctx.audio.resume();
+    startGame(mode);
+    lockAttempts++;
+    requestLock();
+  });
+}
 document.getElementById('btn-menu').addEventListener('click', (e) => { e.stopPropagation(); quitToMenu(); });
 
 document.addEventListener('pointerlockchange', () => {
@@ -293,14 +332,28 @@ function tick(dt) {
       ctx.weapons.update(dt);
       ctx.enemies.update(dt);
       ctx.pickups.update(dt);
+      if (state.mode === 'story') ctx.story?.update?.(dt);
       if (state.time >= nextWaveAt) startNextWave();
       if (state.time >= deathAt) {
         deathAt = Infinity;
-        state.phase = 'dead';
-        recordRun();
         ctx.audio.setJet(0);
-        if (document.pointerLockElement) document.exitPointerLock();
-        ctx.hud.showGameOver();
+        if (state.mode === 'story' && state.lives > 1) {
+          // V13: burn a life — points reset, purchases/world state persist, auto-respawn at the spawn.
+          state.lives -= 1;
+          state.score = 0;
+          events.emit('score', { delta: 0, total: 0 });
+          ctx.hud.message?.('SIGNAL LOST', 3, `${state.lives} ${state.lives === 1 ? 'LIFE' : 'LIVES'} REMAINING`);
+          reviveAt = state.time + 3;
+        } else {
+          state.phase = 'dead';
+          recordRun();
+          if (document.pointerLockElement) document.exitPointerLock();
+          ctx.hud.showGameOver();
+        }
+      }
+      if (state.time >= reviveAt) {
+        reviveAt = Infinity;
+        ctx.player.revive?.();
       }
     } else if (state.phase !== 'playing') {
       // Attract mode: slow camera orbit around the hub so the menu has a living backdrop.

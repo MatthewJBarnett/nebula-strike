@@ -3,12 +3,27 @@
 // Ground walkers (grunt/brute) are the backbone of every wave: dropships fly in, hover over a
 // landing spot and unload squads that march on the player (gravity + ground snap, edge probes,
 // jetpack hops between platforms).  Flying types (drone/seeker/sentinel/wraith) are rare specials
-// that still warp in from the staggered spawn queue.  (V3: the stationary turret type is removed —
-// every enemy moves; world.turretSpots still exists but is unused here.)  All enemy
+// that still warp in from the staggered spawn queue.  (V3 removed the stationary turret from
+// SURVIVAL — "every enemy moves" is a SURVIVAL-ONLY rule per the design owner; V12 Phase B re-adds
+// the turret as a STORY-ONLY spawnable that no wave table ever emits.)  All enemy
 // types share one flying steering core, one pooled InstancedMesh projectile system, and pooled
 // per-type meshes (merged hulls + shared trim materials).  Dropships are NOT enemies: no health,
 // not raycastable, never in `list` — but their undelivered squads count toward aliveCount() so
 // waveClear can never fire early.  Mesh convention: every enemy's local +Z is "forward".
+// V8 story mode adds three wave-system-free entry points — spawnAt (single warp-in),
+// spawnShipSquad (one dropship delivery) and registerStructure (static destructible objective) —
+// none of which touch waveActive/queue/schedule state or emit waveStart/waveClear, so survival
+// wave behaviour is untouched and story squads can never confuse wave-clear logic.
+// V10 §1 adds opt-in dormancy to spawnAt ({ dormant, aggroRange }) — and V12 Phase B adds
+// opts.hpMul (story hp multiplier, e.g. the "enforcer" sentinel): dormant enemies idle at their
+// spawn post (walkers shuffle, flyers loiter-hover; no LOS/combat) until the player closes within
+// aggroRange or they take damage — waking chains within 15 m.  threatCount() (alive, spawned,
+// non-dormant, non-structure) feeds the music intensity; aliveCount is unchanged.
+// V12 Phase C adds the FOUNDRY WARDEN story boss (spawnWarden): a non-pooled ~6 m walker whose
+// entire health pool lives in three SEQUENTIAL weak-point structures (leg armor → thrusters →
+// core) registered through the internal structure machinery and re-positioned from the body
+// every frame — the hull itself is deliberately unhittable (radius ≈ 0, no-op takeDamage).
+// See the Warden class and spawnWarden() for the full binding contract.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
@@ -31,12 +46,19 @@ const SNAP_DIST = 0.35;       // max downward ground-snap while descending
 const EDGE_PROBE = 1.6;       // metres ahead a walker checks for floor
 const EDGE_DROP = 3;          // no floor within this far below the probe = an edge
 const WALK_SEP = 2.6;         // walkers pack tighter than flyers (marching-horde feel)
+// V9 §3 ripper melee tuning (story-only type — inert in survival, no wave ever emits one)
+const MELEE_RANGE = 2.3;      // metres — swipe reach (nearest of player eye / feet)
+const MELEE_DMG = 12;         // per swipe, via player.takeDamage (shield absorbs first — V4 flow)
+const MELEE_CD = 0.8;         // seconds between swipes
 // Walker jetpack caps (V3 §3) — design rule: walker jetpacks are ALWAYS weaker than the player's
 // sustained, fuel-fed jetpack.  A hop is a single ballistic thrust burst: launch vy is clamped to
 // ≤ HOP_VY_MAX = 17 (apex = vy²/2g ≈ 5.2 m, vs the player's unlimited sustained climb at 15 m/s),
 // there is NO mid-air re-thrust (updateHop only applies light horizontal steering, never vertical
 // thrust), and hops are rate-limited by HOP_CD ≥ 5 s.  Keep it that way.
-const HOP_CD = 5;             // min seconds between jet hops (≥ 5 s — do not lower)
+// V9 §3 AMENDMENT to V3 §3: the cooldown (and ONLY the cooldown) may be overridden per type via
+// DEFS.<type>.hopCooldown, consumed wherever HOP_CD is used (tryHop / rescueHop).  Only the
+// story-only ripper defines one (2.5 s); every other cap above is NOT overridable.
+const HOP_CD = 5;             // default min seconds between jet hops (≥ 5 s — do not lower)
 const HOP_VY_MIN = 13;        // ballistic launch vy clamp (m/s)
 const HOP_VY_MAX = 17;        // hard vy cap → apex ≈ 5 m; never exceed (player must out-fly walkers)
 const HOP_RANGE = 30;         // max horizontal hop distance (m)
@@ -45,17 +67,81 @@ const HOVER_H = 2.2;          // dropship hover height above its landing spot
 const UNLOAD_DT = 0.7;        // seconds between squad drops from the hatch
 const SHIP_STAGGER = 8;       // seconds between dropship launches
 
+// ---- V10 §1 dormancy (story pre-spawns packs via spawnAt opts; survival NEVER passes dormant —
+// spawn() re-defaults every dormancy field, so pooled reuse can't leak it into survival either)
+const DORMANT_AGGRO = 38;     // default wake radius (spawnAt opts.aggroRange overrides per enemy)
+const WAKE_CHAIN = 15;        // waking wakes every dormant enemy within this radius (pack aggro)
+const IDLE_WANDER = 3;        // dormant walkers idle-shuffle within this radius of their post
+const IDLE_SPEED = 1.6;       // dormant walker amble speed (m/s) — slow cadence
+const WAKE_FLASH = 0.22;      // wake emissive-flare duration (the flashT/unflash path restores)
+
+// ---- V12 Phase C: Foundry Warden tuning (BINDING boss design — marked numbers are the contract)
+const WARDEN_RISE_T = 1.7;       // seconds the boss takes to rise out of the assembly pit
+const WARDEN_RISE_DEPTH = 7.5;   // how far below the yard floor it starts
+const WARDEN_ARENA_SLACK = 5;    // stalks within arena radius + 5 (binding)
+const WARDEN_SPEED_P3 = 2.5;     // core-phase limp (binding; P1/P2 stalk speed = DEFS.warden.speed)
+const WARDEN_ACCEL = 6;          // horizontal steering gain (1/s)
+const WARDEN_VOLLEY_CD = 2.2;    // arm-cannon volley cadence (binding; rate ×2 in P3)
+const WARDEN_VOLLEY_DMG = 14;    // per bolt, 3 bolts per volley (binding)
+const WARDEN_VOLLEY_RANGE = 75;  // LOS-gated via the shared canFire path
+const WARDEN_STOMP_TRIGGER = 6;  // player within 6 m starts the telegraphed foot-raise (binding)
+const WARDEN_STOMP_R = 7;        // shockwave radius (binding) — GROUNDED players only (the jump counter)
+const WARDEN_STOMP_DMG = 24;     // (binding)
+const WARDEN_STOMP_RAISE = 0.55; // foot-raise telegraph duration
+const WARDEN_STOMP_CD = 2.8;     // min seconds between stomps
+const WARDEN_SLAM_CD = 8;        // jet-hop slam cadence (binding ~8 s; phase 2 only — thrusters die with P2)
+const WARDEN_SLAM_TELE = 0.8;    // crouch + jet-glow telegraph before the leap
+const WARDEN_SLAM_R = 8;         // landing shock radius (binding)
+const WARDEN_SLAM_DMG = 30;      // (binding) — grounded players only, same jump counter as the stomp
+const WARDEN_SLAM_VY = 22;       // boss-scale leap. Deliberately above HOP_VY_MAX: V3 §3's caps bind
+                                 // WALKER jetpacks; the Warden's slam is its own telegraphed attack.
+const WARDEN_BEAM_AIR_T = 1.2;   // continuous airborne seconds in the arena before the lock warning (binding)
+const WARDEN_BEAM_CHARGE = 0.7;  // 'wardenBeam' lock-warning charge before damage starts
+const WARDEN_BEAM_TICK = 0.4;    // damage tick period while airborne (binding)
+const WARDEN_BEAM_DMG = 6;       // per tick (binding); touching ground breaks the lock
+const WARDEN_NOVA_CD = 7;        // ground ring-nova cadence (phase 3)
+const WARDEN_NOVA_CHARGE = 0.9;  // clear charge-up glow (core flare) before release
+const WARDEN_NOVA_R = 10;        // ring expands to r 10 (binding)
+const WARDEN_NOVA_DMG = 18;      // (binding) — grounded players only when the front crosses them (jump it)
+const WARDEN_NOVA_EXPAND = 1.15; // seconds the ring takes to reach full radius
+const WARDEN_STAGGER_T = 2;      // stagger + roar between phases (binding)
+const WARDEN_PHASES = [          // hp 800/800/1000; radii enlarged post-playtest (V14.1) — the old
+  { label: 'LEG ARMOR', hp: 800, r: 2.3, score: 500 },   // 1.6/1.5/1.2 spheres were too easy to whiff
+  { label: 'THRUSTERS', hp: 800, r: 2.0, score: 500 },   // with no feedback, reading as "boss takes
+  { label: 'CORE', hp: 1000, r: 1.6, score: 1000 },      // no damage"; a marker now shows the target
+];
+
 // Per-type tuning. `explode` = particles.explode scale, `sound` = death sound.
 // V2: walkers (grunt/brute) are the wave backbone; flyers are rare specials and worth more.
 const DEFS = {
   drone:    { radius: 0.9,  hp: 40,  score: 150, color: 0xff8a00, speed: 16,  accel: 5,   explode: 1,   sound: 'explosion' },
   seeker:   { radius: 0.7,  hp: 25,  score: 100, color: 0xff3355, speed: 22,  accel: 6,   explode: 0.8, sound: 'explosion' },
   sentinel: { radius: 2.2,  hp: 220, score: 500, color: 0xff2bd6, speed: 6,   accel: 2.5, explode: 3,   sound: 'explosionBig' },
-  // (V3: turret type removed — every enemy moves)
+  // turret (V12 Phase B, STORY-ONLY): the V3 note "turret removed — every enemy moves" is a
+  // SURVIVAL-ONLY rule per the design owner, so the stationary turret returns for the story
+  // defense layer.  Never in any survival wave table (startWave only ever emits grunt/brute
+  // walkers + the drone/wraith/sentinel/seeker specials); story.js fields it explicitly via
+  // spawnAt at AA/camp posts.  Was cyan pre-V3 — accents re-tinted enemy-red 0xff3355 for story.
+  // speed/accel 0: truly static — also skips takeDamage's knockback path (guarded on speed > 0).
+  turret:   { radius: 1.2,  hp: 120, score: 200, color: 0xff3355, speed: 0,   accel: 0,   explode: 1.6, sound: 'explosion' },
   wraith:   { radius: 1.0,  hp: 60,  score: 200, color: 0x8a4dff, speed: 11,  accel: 5,   explode: 1.2, sound: 'explosion' },
   // walkers: `speed` = walk speed (m/s), `accel` = horizontal steering gain (1/s), `knock` = knockback mul
   grunt:    { radius: 0.75, hp: 55,  score: 100, color: 0xff8a00, speed: 5.5, accel: 8,   explode: 1,   sound: 'explosion' },
   brute:    { radius: 1.15, hp: 170, score: 250, color: 0xff2bd6, speed: 3.6, accel: 6,   explode: 1.8, sound: 'explosionBig', knock: 0.35 },
+  // ripper (V9 §3, STORY-ONLY): melee rush-down walker — never in any survival wave table
+  // (startWave only ever emits grunt/brute + the drone/wraith/sentinel/seeker specials);
+  // story.js spawns it explicitly via spawnAt / spawnShipSquad.  `hopCooldown` is the per-type
+  // hop-cooldown override (V9 §3 amends V3 §3's "HOP_CD ≥ 5 s" for THIS TYPE ONLY — rippers hop
+  // platforms readily at 2.5 s; the HOP_VY/HOP_APEX clamps and no-re-thrust rule still apply).
+  ripper:   { radius: 0.7,  hp: 40,  score: 75,  color: 0xff3355, speed: 7,   accel: 10,  explode: 1,   sound: 'explosion', hopCooldown: 2.5 },
+  // warden (V12 Phase C, STORY-ONLY BOSS): the Foundry Warden — never pooled, never in any wave
+  // table, NOT in CTORS (spawnAt('warden') returns null); spawned ONLY via spawnWarden().
+  // radius ≈ 0 on purpose: the hull is NOT a target — all boss health lives in the three tracked
+  // weak-point structures, and the class overrides takeDamage to a no-op, so every player-weapon
+  // path (raycast sphere tests, pierce loops, splash) passes through the body to the registered
+  // weak point.  `speed` = P1/P2 stalk speed (P3 drops to WARDEN_SPEED_P3 via the phase machine);
+  // hp/score are unused placeholders (death is driven by the core structure, not this.health).
+  warden:   { radius: 0.001, hp: 1,  score: 0,   color: 0xff3355, speed: 4,   accel: 6,   explode: 4,   sound: 'explosionBig' },
 };
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 const damp = (a, b, lambda, dt) => a + (b - a) * (1 - Math.exp(-lambda * dt));
@@ -257,6 +343,111 @@ function buildAssets() {
     boxPart(0.18, 0.04, 0.18, -0.22, -0.31, -0.52),
     part(heavyRing, 0.73, 0.02, 1.28),                   // muzzle ring
   ]);
+  // ripper (V9 §3): thin hunched blade-armed rush-down mech (feet ≈ 0.82 below origin) — narrow
+  // forward-pitched torso, low head, slender arms; the twin blade fins are the HDR crimson trim.
+  // No barrel/muzzle geometry on purpose: this type has no ranged fire path.
+  g.ripperHull = merge([
+    boxPart(0.44, 0.5, 0.42, 0, 0.16, 0.04, 0.3),        // hunched torso (pitched forward)
+    boxPart(0.24, 0.18, 0.3, 0, 0.42, 0.26),             // head, held low and forward
+    boxPart(0.36, 0.2, 0.3, 0, -0.22, -0.04),            // pelvis
+    boxPart(0.16, 0.16, 0.2, 0.32, 0.34, 0.08),          // shoulders
+    boxPart(0.16, 0.16, 0.2, -0.32, 0.34, 0.08),
+    boxPart(0.09, 0.34, 0.12, 0.36, 0.06, 0.14, 0.5),    // blade arms (angled forward)
+    boxPart(0.09, 0.34, 0.12, -0.36, 0.06, 0.14, 0.5),
+    boxPart(0.34, 0.3, 0.14, 0, 0.2, -0.26),             // jet backpack
+    boxPart(0.1, 0.22, 0.1, 0.1, 0, -0.3),               // thruster nozzles
+    boxPart(0.1, 0.22, 0.1, -0.1, 0, -0.3),
+  ]);
+  g.ripperLeg = merge([                                  // slender leg (hip at origin, extends down)
+    boxPart(0.12, 0.26, 0.17, 0, -0.11, 0),              // thigh
+    boxPart(0.09, 0.24, 0.12, 0, -0.32, 0.03),           // shin
+    boxPart(0.13, 0.06, 0.26, 0, -0.44, 0.06),           // foot
+  ]);
+  g.ripperTrim = merge([                                 // HDR crimson: twin blade fins + visor + thruster tips
+    boxPart(0.035, 0.46, 0.72, 0.42, 0.04, 0.38, -0.5),  // blade fins (thin, raked forward)
+    boxPart(0.035, 0.46, 0.72, -0.42, 0.04, 0.38, -0.5),
+    boxPart(0.18, 0.04, 0.04, 0, 0.44, 0.42),            // visor slit
+    boxPart(0.12, 0.03, 0.12, 0.1, -0.13, -0.3),         // thruster tips
+    boxPart(0.12, 0.03, 0.12, -0.1, -0.13, -0.3),
+  ]);
+  // turret (V12 Phase B, STORY-ONLY — see the DEFS note): static emplacement, base plate bottom
+  // at local y −1.0 (story spawns it at ground y + 1.0).  The base is merged and static; the head
+  // (block + housings + twin barrels) is its own merged geometry, parented to a yaw/pitch pivot at
+  // local y 0.45 so it can track the player and idle-sweep while dormant.  HDR trim is split into
+  // a head part and a base part (both share trimMat.turret — one pulsed material, two meshes).
+  const turretRing = new THREE.TorusGeometry(0.5, 0.035, 6, 28); turretRing.rotateX(HALF);   // flat collar ring
+  _tmpGeos.push(turretRing);
+  g.turretBase = merge([
+    boxPart(1.6, 0.3, 1.6, 0, -0.85, 0),                 // ground plate (bottom at y −1.0)
+    boxPart(1.05, 0.5, 1.05, 0, -0.5, 0),                // pedestal
+    boxPart(0.62, 0.75, 0.62, 0, -0.02, 0),              // column
+    boxPart(0.92, 0.14, 0.92, 0, 0.32, 0),               // head bearing collar
+  ]);
+  g.turretHead = merge([                                 // local space of the head pivot (mesh y 0.45)
+    boxPart(0.85, 0.45, 0.95, 0, 0.1, 0),                // head block
+    boxPart(0.3, 0.3, 0.72, 0.3, 0.05, 0.36),            // barrel housings
+    boxPart(0.3, 0.3, 0.72, -0.3, 0.05, 0.36),
+    part(g.barrel, 0.3, 0.05, 0.9, 0, 0, 0, 0.9, 0.9, 0.55),     // twin barrels (tips ≈ z 1.26)
+    part(g.barrel, -0.3, 0.05, 0.9, 0, 0, 0, 0.9, 0.9, 0.55),
+    boxPart(0.5, 0.2, 0.4, 0, 0.38, -0.15),              // sensor housing
+  ]);
+  g.turretHeadTrim = merge([                             // HDR accents on the rotating head
+    boxPart(0.55, 0.06, 0.05, 0, 0.24, 0.49),            // visor slit
+    part(gunRing, 0.3, 0.05, 1.26), part(gunRing, -0.3, 0.05, 1.26),   // muzzle rings
+  ]);
+  g.turretBaseTrim = merge([                             // HDR accents on the static base
+    part(turretRing, 0, 0.42, 0),                        // collar ring under the head
+    boxPart(1.1, 0.06, 0.06, 0, -0.68, 0.55),            // pedestal warning strips
+    boxPart(1.1, 0.06, 0.06, 0, -0.68, -0.55),
+  ]);
+  // warden (V12 Phase C, STORY-ONLY boss): ~6 m walker in the house style — one merged hull, one
+  // merged HDR trim, one shared leg geometry (hip at origin, foot bottom ≈ −2.62), plus bespoke
+  // glow geometry for the three weak points (leg plates / thruster discs / chest core) and the
+  // world-space beam + ground-ring effect meshes.  Origin = torso centre, feet 3.75 below.
+  g.wardenHull = merge([
+    boxPart(2.9, 1.9, 2.1, 0, 0.15, 0),                 // torso
+    boxPart(2.3, 1.2, 0.5, 0, 0.0, 1.1),                // chest plate (core sits proud of it)
+    boxPart(0.95, 0.62, 1.05, 0, 1.42, 0.3),            // head
+    boxPart(1.7, 0.85, 1.35, 0, -1.0, 0),               // pelvis
+    boxPart(1.0, 0.95, 1.0, 1.85, 0.85, 0),             // shoulder pods
+    boxPart(1.0, 0.95, 1.0, -1.85, 0.85, 0),
+    boxPart(0.6, 0.65, 2.0, 1.95, 0.35, 0.5),           // arm-cannon housings
+    boxPart(0.6, 0.65, 2.0, -1.95, 0.35, 0.5),
+    part(g.barrel, 1.95, 0.35, 1.5, 0, 0, 0, 2.6, 2.6, 1.5),   // cannon barrels (tips ≈ z 2.48)
+    part(g.barrel, -1.95, 0.35, 1.5, 0, 0, 0, 2.6, 2.6, 1.5),
+    boxPart(2.2, 1.6, 0.95, 0, 0.75, -1.5),             // back thruster block (P2 weak point)
+    boxPart(0.42, 1.0, 0.42, 0.65, 0.75, -2.05),        // thruster nozzles
+    boxPart(0.42, 1.0, 0.42, -0.65, 0.75, -2.05),
+    boxPart(0.42, 1.0, 0.42, 0, 0.75, -2.05),
+  ]);
+  g.wardenLeg = merge([                                  // hip at origin, extends down (legs share it)
+    boxPart(0.78, 1.4, 0.98, 0, -0.62, 0.04),           // thigh
+    boxPart(0.62, 0.55, 0.75, 0, -1.32, 0.1),           // knee
+    boxPart(0.55, 1.15, 0.72, 0, -1.95, 0),             // shin
+    boxPart(0.85, 0.35, 1.5, 0, -2.45, 0.16),           // foot
+  ]);
+  g.wardenTrim = merge([                                 // HDR enemy-red accents
+    boxPart(0.72, 0.09, 0.06, 0, 1.5, 0.85),            // visor slit
+    boxPart(1.9, 0.08, 0.07, 0, 0.62, 1.14),            // chest strips
+    boxPart(1.9, 0.08, 0.07, 0, -0.52, 1.14),
+    boxPart(0.09, 0.09, 1.0, 2.06, 1.34, 0),            // shoulder edge rails
+    boxPart(0.09, 0.09, 1.0, -2.06, 1.34, 0),
+    boxPart(1.75, 0.09, 0.09, 0, -1.44, 0.7),           // pelvis warning strip
+    part(heavyRing, 1.95, 0.35, 2.48, 0, 0, 0, 2),      // cannon muzzle rings
+    part(heavyRing, -1.95, 0.35, 2.48, 0, 0, 0, 2),
+  ]);
+  g.wardenThrust = merge([                               // thruster exhaust discs (P2 weak-point glow)
+    part(podDisc, 0.65, 0.75, -2.32, HALF, 0, 0, 1.1),
+    part(podDisc, -0.65, 0.75, -2.32, HALF, 0, 0, 1.1),
+    part(podDisc, 0, 0.75, -2.32, HALF, 0, 0, 1.1),
+  ]);
+  g.wardenCore = new THREE.IcosahedronGeometry(0.62, 1); // chest core (P3 weak-point glow)
+  g.wardenLegPlate = new THREE.BoxGeometry(0.5, 1.5, 0.2);         // knee/shin armor glow (P1)
+  g.wardenRing = new THREE.RingGeometry(0.86, 1, 48);    // ground ring-nova (flat, expands via scale)
+  g.wardenRing.rotateX(-HALF);
+  g.wardenBeamGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);   // anti-hover beam (axis → +Z)
+  g.wardenBeamGeo.rotateX(HALF);
+
   // dropship (~7–8 m angular hull, +Z forward, belly at local y ≈ 0.2)
   g.shipHull = merge([
     boxPart(2.6, 1.5, 6.2, 0, 0.95, -0.4),               // fuselage
@@ -337,6 +528,11 @@ class Enemy {
     this.facing = new THREE.Vector3(0, 0, 1);
     this.toPlayer = new THREE.Vector3(0, 0, 1);       // unit vector enemy → player eye
     this.dist = 0;                                    // distance to player eye
+    // V10 §1 dormancy: dormant enemies idle at `post` (a copy of the spawn pos) until the player
+    // closes within aggroRange or they take damage; survival never sets dormant.
+    this.post = new THREE.Vector3();
+    this.dormant = false;
+    this.aggroRange = DORMANT_AGGRO;
     this.roll = 0;
     this.bodyMat = sys.assets.bodyMat[type].clone();
     this.coreMat = sys.assets.coreMat[type].clone();
@@ -356,11 +552,20 @@ class Enemy {
   /** `drop = true` skips the warp-in (dropship deliveries just step out of the hatch, full scale). */
   spawn(pos, drop = false) {
     this.id = ++this.sys.nextId;
+    // V12 Phase B: re-default max hp on EVERY spawn — spawnAt applies its opts.hpMul AFTER spawn
+    // returns (same pattern as the dormancy opts), so pooled reuse can never leak a multiplied
+    // hp bar into survival or a later story spawn.
+    this.maxHealth = this.def.hp;
     this.health = this.maxHealth;
     this.alive = true; this.spawned = true; this.warping = !drop;
     this.hasLOS = true; this.losTimer = Math.random() * 0.2; this.noLosT = 0;
     this.warpT = 0; this.flashT = 0;
     this.position.copy(pos);
+    // V10 §1: every spawn path (wave warp-in, dropship deliver, story spawnAt) resets dormancy —
+    // spawnAt applies its opts AFTER spawn returns, so pooled reuse can never leak dormancy.
+    this.post.copy(pos);                       // copy: `pos` may be caller scratch
+    this.dormant = false;
+    this.aggroRange = DORMANT_AGGRO;
     this.velocity.set(0, 0, 0);
     this.accel.set(0, 0, 0);
     this.roll = 0;
@@ -391,15 +596,21 @@ class Enemy {
     this.dist = this.toPlayer.length();
     if (this.dist > 1e-4) this.toPlayer.divideScalar(this.dist); else this.toPlayer.set(0, 0, 1);
 
+    // V10 §1: proximity wake — `dist` is maintained above even while dormant
+    if (this.dormant && this.dist < this.aggroRange) this.wake();
+
     // Line of sight to the player, sampled a few times a second (cheap AABB raycast). Enemies that lose
     // sight re-route instead of orbiting behind cover, and hold fire instead of shooting into walls.
-    this.losTimer -= dt;
-    if (this.losTimer <= 0) {
-      this.losTimer = 0.15 + Math.random() * 0.1;
-      const world = this.ctx.world;
-      this.hasLOS = !(world?.raycast && world.raycast(this.position, this.toPlayer, this.dist));
+    // Skipped entirely while dormant (V10: sleeping packs are cheap — no rays, no combat).
+    if (!this.dormant) {
+      this.losTimer -= dt;
+      if (this.losTimer <= 0) {
+        this.losTimer = 0.15 + Math.random() * 0.1;
+        const world = this.ctx.world;
+        this.hasLOS = !(world?.raycast && world.raycast(this.position, this.toPlayer, this.dist));
+      }
+      this.noLosT = this.hasLOS ? 0 : this.noLosT + dt;
     }
-    this.noLosT = this.hasLOS ? 0 : this.noLosT + dt;
 
     if (this.warping) {
       this.warpT += dt;
@@ -411,8 +622,40 @@ class Enemy {
       this.flashT -= dt;
       if (this.flashT <= 0) this.unflash();
     }
+    if (this.dormant) { this.idle(dt); this.animate(dt); return; }   // V10: no pursuit/fire/hops
     this.think(dt);
     this.animate(dt);
+  }
+
+  /** V10 §1 dormant behaviour — flyers loiter-hover near the post (Walker overrides with an
+   *  idle-shuffle).  Runs INSTEAD of think() while dormant: no pursuit, no firing, no LOS. */
+  idle(dt) {
+    _steer.subVectors(this.post, this.position);
+    _steer.y += Math.sin(this.sys.time * 0.8 + this.id) * 0.7;       // gentle hover bob
+    const l = _steer.length();
+    const sp = Math.min(l * 0.6, 3);                                 // drift home, never racing
+    if (l > 1e-4) _steer.multiplyScalar(sp / l); else _steer.set(0, 0, 0);
+    this.moveFlying(dt, _steer, null);
+  }
+
+  /** V10 §1: dormant → awake (proximity or damage).  Waking chains to every dormant enemy within
+   *  WAKE_CHAIN (pack aggro).  `dormant` is cleared FIRST, so each enemy wakes exactly once and
+   *  the chain can never recurse back — a woken enemy waking others is fine and terminates.
+   *  Once awake it is a normal enemy forever (no de-aggro path exists). */
+  wake() {
+    if (!this.dormant) return;
+    this.dormant = false;
+    this.losTimer = 0;                        // resample LOS on the next awake frame
+    this.flashT = WAKE_FLASH;                 // emissive flare — the existing unflash path restores
+    this.bodyMat.emissive.set(this.def.color);
+    this.bodyMat.emissiveIntensity = 3;
+    this.ctx.audio?.play?.('seekerBeep', { pos: this.position, pitch: 0.6, volume: 0.5 });
+    const list = this.sys.list;
+    for (let i = 0, n = list.length; i < n; i++) {
+      const o = list[i];
+      if (o === this || !o.dormant || !o.alive || !o.spawned) continue;   // structures have no dormant flag → skipped
+      if (o.position.distanceToSquared(this.position) < WAKE_CHAIN * WAKE_CHAIN) o.wake();
+    }
   }
 
   /** True when this enemy may shoot: materialised, player alive, within range. */
@@ -424,6 +667,7 @@ class Enemy {
   // ---- damage / death
   takeDamage(amount, point = null, dir = null) {
     if (!this.alive || this.warping || !(amount > 0)) return;
+    if (this.dormant) this.wake();            // V10: wake BEFORE the damage — retaliation is instant
     this.health -= amount;
     this.flashT = FLASH_TIME;
     this.bodyMat.emissive.setRGB(1, 1, 1);
@@ -845,6 +1089,9 @@ class Walker extends Enemy {
     this.navT = 0; this.escapeT = 0;
     this.navAnchor.copy(this.position);
     this.fireTimer = 1 + Math.random();
+    // V10 §1 dormant idle-shuffle state (harmless while awake — only idle() reads it)
+    this.idleT = 0;
+    this.wanderX = this.position.x; this.wanderZ = this.position.z;
     this.legL.rotation.x = 0; this.legR.rotation.x = 0;
     this.hull.position.y = 0;
   }
@@ -1030,6 +1277,73 @@ class Walker extends Enemy {
     this.airT = 0;
   }
 
+  /** V10 §1 dormant idle: stand/shuffle within IDLE_WANDER (~3 m) of the post — a slow amble
+   *  toward a fresh wander point every few seconds, reusing the walking machinery (ground snap,
+   *  gravity, think()'s chest-height collider avoidance, the walk-cycle animate).  No pursuit, no
+   *  fire, no hops and no ledge guard (posts sit on solid ground, and the killY check below still
+   *  catches a mis-placed post) — but the pushOut block IS kept: a wander point can land inside a
+   *  nearby cover boulder, and without it an idling walker would clip straight through the rock.
+   *  Facing drifts slowly; it never snaps to the player. */
+  idle(dt) {
+    const world = this.ctx.world, pos = this.position, vel = this.velocity;
+    if (pos.y - this.footOffset < (world?.killY ?? -30)) { this.alive = false; this.mesh.visible = false; return; }
+    // ground snap ≤ SNAP_DIST while descending, else gravity — same pattern as think()
+    const wasGrounded = this.grounded;
+    this.grounded = false;
+    if (vel.y <= 0.01 && world?.raycast) {
+      const fall = (-vel.y + GRAVITY * dt) * dt;
+      const hit = world.raycast(pos, DOWN, this.footOffset + Math.max(SNAP_DIST, fall));
+      if (hit && hit.normal.y > 0.5 && hit.distance >= this.footOffset - 0.58) {
+        pos.y = hit.point.y + this.footOffset;
+        this.grounded = true;
+      }
+    }
+    if (this.grounded) {
+      if (!wasGrounded) this.land();
+      if (vel.y < 0) vel.y = 0;
+    } else {
+      vel.y = Math.max(vel.y - GRAVITY * dt, -TERMINAL);
+      this.airT += dt;
+    }
+    // fresh wander point near the post every few seconds
+    this.idleT -= dt;
+    if (this.idleT <= 0) {
+      this.idleT = 2.5 + Math.random() * 3.5;
+      const a = Math.random() * Math.PI * 2, r = Math.random() * IDLE_WANDER;
+      this.wanderX = this.post.x + Math.cos(a) * r;
+      this.wanderZ = this.post.z + Math.sin(a) * r;
+    }
+    _dir.set(this.wanderX - pos.x, 0, this.wanderZ - pos.z);
+    const hd = _dir.length();
+    const speed = this.grounded && hd > 0.35 ? Math.min(IDLE_SPEED, this.def.speed) : 0;
+    if (hd > 1e-4) _dir.divideScalar(hd); else _dir.set(0, 0, 1);
+    _acc.set((_dir.x * speed - vel.x) * this.def.accel, 0, (_dir.z * speed - vel.z) * this.def.accel);
+    // collider avoidance — think()'s chest-height probe verbatim, minus the tangential-slide terms
+    // (idle walkers have no pursuit direction to skirt along): repels the amble from cover boulders
+    // near the post and hard-resolves real penetration when a wander point falls inside one
+    if (world?.pushOut) {
+      _probe.set(pos.x, pos.y + 0.45, pos.z);
+      world.pushOut(_probe, this.footOffset - 0.13, _push);
+      const plen = _push.length();
+      if (plen > 1e-5) {
+        _acc.x += _push.x * 10; _acc.z += _push.z * 10;
+        if (plen > 0.5) {
+          const k = (plen - 0.5) / plen;
+          pos.x += _push.x * k; pos.z += _push.z * k;  // horizontal resolve only — snap owns Y
+        }
+      }
+    }
+    vel.x += _acc.x * dt; vel.z += _acc.z * dt;
+    pos.addScaledVector(vel, dt);
+    // slow facing drift: face travel while shuffling, else meander around the current yaw
+    const hs = Math.hypot(vel.x, vel.z);
+    const ty = hs > 0.4 ? Math.atan2(vel.x, vel.z)
+      : this.yawA + Math.sin(this.sys.time * 0.35 + this.id * 1.7) * 0.3;
+    this.yawA = wrapAngle(this.yawA + wrapAngle(ty - this.yawA) * (1 - Math.exp(-2.5 * dt)));
+    _euler.set(0, this.yawA, 0);
+    this.mesh.quaternion.setFromEuler(_euler);
+  }
+
   /** Stuck against a big obstacle: prefer a clear jetpack hop; else commit to a tangential detour walk. */
   startEscape(dirToPlayer, pl, hd) {
     if (this.hopCd <= 0) this.tryHop(pl, hd);
@@ -1069,7 +1383,11 @@ class Walker extends Enemy {
     let tx = 0, ty = 0, tz = 0, ok = false;
     if (hd <= 28 && this.hasLOS) {     // no LOS → hopping straight at the player just hits the wall
       const dy = pl.feet.y + this.footOffset - this.position.y;
-      if (dy <= HOP_APEX && !this.hopBlocked(world, pl.feet.x, pl.feet.y, pl.feet.z)) {
+      // Landing check: never hop at a player hovering over the void — require floor within ~5 m
+      // below the target, else fall through to node routing (prevents bait-the-melee-squad suicides).
+      _probe.set(pl.feet.x, pl.feet.y + 0.5, pl.feet.z);
+      const floorBelow = world?.raycast ? !!world.raycast(_probe, DOWN, 5.5) : true;
+      if (dy <= HOP_APEX && floorBelow && !this.hopBlocked(world, pl.feet.x, pl.feet.y, pl.feet.z)) {
         tx = pl.feet.x; ty = pl.feet.y; tz = pl.feet.z; ok = true;
       }
     }
@@ -1105,7 +1423,10 @@ class Walker extends Enemy {
     this.hopTarget.set(tx, ty + this.footOffset, tz);
     this.hopping = true;
     this.grounded = false;
-    this.hopCd = HOP_CD + Math.random() * 3;
+    // V9 §3: per-type cooldown override (DEFS.<type>.hopCooldown — only the story ripper defines
+    // one, 2.5 s); jitter shrinks for short cooldowns so a 2.5 s ripper stays ~2.5–3.5 s.
+    const cd = this.def.hopCooldown ?? HOP_CD;
+    this.hopCd = cd + Math.random() * (cd < HOP_CD ? 1 : 3);
     this.burstLeft = 0;
     this.ctx.audio?.play?.('enemyJet', { pos: this.position, volume: 0.8 });
   }
@@ -1138,7 +1459,10 @@ class Walker extends Enemy {
     vel.y = vy;
     this.hopTarget.set(tx, ty + this.footOffset, tz);
     this.hopping = true;
-    this.hopCd = HOP_CD + Math.random() * 3;
+    // V9 §3: per-type cooldown override (DEFS.<type>.hopCooldown — only the story ripper defines
+    // one, 2.5 s); jitter shrinks for short cooldowns so a 2.5 s ripper stays ~2.5–3.5 s.
+    const cd = this.def.hopCooldown ?? HOP_CD;
+    this.hopCd = cd + Math.random() * (cd < HOP_CD ? 1 : 3);
     this.burstLeft = 0;
     _jetP.set(pos.x, pos.y - this.footOffset * 0.5, pos.z);      // launch burst fx (updateHop keeps it going while ascending)
     this.ctx.particles?.jet?.(_jetP, DOWN, 0.8);
@@ -1277,6 +1601,883 @@ class Brute extends Walker {
   }
 }
 
+// ripper (V9 §3, STORY-ONLY): blade-armed melee rush-down walker — thin agile silhouette, twin
+// glowing blade fins, hunched. MELEE ONLY: no ranged fire path (updateFire swipes instead of
+// shooting). Fast walk (speed 7) and hops platforms readily — DEFS.ripper.hopCooldown = 2.5 s is
+// consumed generically by tryHop/rescueHop; the HOP_VY/HOP_APEX clamps and no-re-thrust rule still
+// apply. Everything else (drops, LOS, ledge guard, self-rescue, pooling) inherits from Walker.
+class Ripper extends Walker {
+  constructor(sys, type) {
+    super(sys, type);
+    this.meleeCd = 0;
+  }
+  build(assets) {
+    const { g, trimMat } = assets;
+    this.footOffset = 0.82;                    // ripperLeg foot bottom −0.47 + hip y −0.35
+    this.hull = new THREE.Mesh(g.ripperHull, this.bodyMat);
+    this.hull.castShadow = true;
+    this.legL = new THREE.Mesh(g.ripperLeg, this.bodyMat);
+    this.legL.position.set(-0.13, -0.35, 0);
+    this.legR = new THREE.Mesh(g.ripperLeg, this.bodyMat);
+    this.legR.position.set(0.13, -0.35, 0);
+    this.legL.castShadow = this.legR.castShadow = true;
+    // shared crimson trim material (the per-frame threat-shimmer loop covers it); no muzzle object
+    this.hull.add(new THREE.Mesh(g.ripperTrim, trimMat.ripper));
+    this.mesh.add(this.hull, this.legL, this.legR);
+    this.addEngine(assets, 0, 0.02, -0.36, 0.55);
+    this.engine.scale.setScalar(0.001);
+    this.strideRate = 2.3;                     // fast scuttling gait
+  }
+  onSpawn() {
+    super.onSpawn();
+    this.meleeCd = 0;
+  }
+  /** Melee swipe: MELEE_DMG within MELEE_RANGE every MELEE_CD s + forward lunge and blade flash.
+   *  Called only while grounded and not hopping (Walker gates the call), so no shooting mid-hop. */
+  updateFire(dt) {
+    if (this.warping) return;                  // safety parity with the ranged types' canFire guard
+    if (this.meleeCd > 0) { this.meleeCd -= dt; return; }
+    const pl = this.ctx.player;
+    if (!pl || pl.alive === false) return;
+    const d = Math.min(this.dist, this.position.distanceTo(pl.feet));
+    if (d > MELEE_RANGE) return;
+    this.meleeCd = MELEE_CD;
+    pl.takeDamage(MELEE_DMG, this.position);
+    // forward lunge (facing refreshed from the walker yaw — orientWalker owns yawA, not facing)
+    this.facing.set(Math.sin(this.yawA), 0, Math.cos(this.yawA));
+    this.velocity.addScaledVector(this.facing, 4);
+    // crimson blade flash at blade reach + reused 'dash' as the swipe whoosh (guarded)
+    _jetP.copy(this.position).addScaledVector(this.facing, 0.7);
+    this.ctx.particles?.flash?.(_jetP, this.color, 5, 0.1, 9);
+    this.ctx.audio?.play?.('dash', { pos: this.position, volume: 0.35, pitch: 0.8 });
+  }
+}
+
+// ---------------------------------------------------------------- turret (V12 Phase B, STORY-ONLY)
+// Static defense emplacement, rebuilt from the pre-V3 cyan turret in the current architecture and
+// re-tinted enemy-red.  The V3 "every enemy moves" rule is SURVIVAL-ONLY per the design owner (see
+// the DEFS note); no survival wave table ever emits this type — story.js spawns it via spawnAt at
+// AA/camp posts.  Truly stationary: no gravity, no steering, and def.speed 0 skips the takeDamage
+// knockback — story must place it on solid ground (base plate bottom sits 1.0 below `position`).
+// The head tracks the player on a yaw/pitch pivot and fires LOS-gated 2-shot bursts (8 dmg,
+// 45 m/s) through the shared sys.fireMul / bolt-pool path, alternating barrels; firing is
+// additionally gated on the head actually FACING the player, so the tracking swing telegraphs
+// every burst (design intent: no invisible or unavoidable damage).  Dormancy (V10 spawnAt opts):
+// a dormant turret's head sweeps a slow idle scan arc; it wakes on proximity/damage and joins the
+// pack-aggro chain exactly like walkers (all shared base-Enemy paths — only idle() is overridden).
+// Pooling/clear() wiring is the standard CTORS/pools path — nothing special to reset beyond onSpawn.
+class Turret extends Enemy {
+  build(assets) {
+    const { g, trimMat } = assets;
+    const base = new THREE.Mesh(g.turretBase, this.bodyMat);
+    base.castShadow = true;
+    const baseTrim = new THREE.Mesh(g.turretBaseTrim, trimMat.turret);
+    this.head = new THREE.Group();                       // yaw/pitch pivot (the root mesh never rotates)
+    this.head.position.y = 0.45;
+    const headHull = new THREE.Mesh(g.turretHead, this.bodyMat);
+    headHull.castShadow = true;
+    this.eye = new THREE.Mesh(g.eye, this.coreMat);      // sensor eye on the head
+    this.eye.position.set(0, 0.38, 0.08);
+    this.muzzles = [];
+    for (const x of [0.3, -0.3]) {
+      const m = new THREE.Object3D();                    // barrel tips (shoot() reads world position)
+      m.position.set(x, 0.05, 1.3);
+      this.head.add(m);
+      this.muzzles.push(m);
+    }
+    this.head.add(headHull, new THREE.Mesh(g.turretHeadTrim, trimMat.turret), this.eye);
+    this.mesh.add(base, baseTrim, this.head);
+  }
+  onSpawn() {
+    // spawn() already pointed `facing` at the player; the head starts there and the idle sweep
+    // (if story spawns it dormant) oscillates around this spawn bearing.
+    this.spawnYaw = Math.atan2(this.facing.x, this.facing.z);
+    this.headYaw = this.spawnYaw;
+    this.head.rotation.set(0, this.headYaw, 0);
+    this.burstLeft = 0; this.burstTimer = 0; this.barrelIdx = 0;
+    this.fireTimer = 1.5 + Math.random();
+  }
+  /** V10 dormant behaviour override: a turret never moves, so instead of the base flyer
+   *  loiter-hover the head sweeps a slow scan arc around the spawn bearing (the telegraphed
+   *  "asleep" state).  headYaw is kept in sync so waking never snaps the head.  Wake itself
+   *  (proximity / damage / pack chain) is the shared base-Enemy path — nothing here to undo. */
+  idle(dt) {
+    this.headYaw = wrapAngle(this.spawnYaw + Math.sin(this.sys.time * 0.45 + this.id * 1.3) * 1.1);
+    this.head.rotation.y = this.headYaw;
+    this.head.rotation.x = damp(this.head.rotation.x, 0, 2, dt);
+  }
+  think(dt) {
+    // head tracking: the root mesh never rotates (orient() is never called), so the world-space
+    // bearing to the player maps directly onto the head pivot's yaw
+    const ty = Math.atan2(this.toPlayer.x, this.toPlayer.z);
+    this.headYaw = wrapAngle(this.headYaw + wrapAngle(ty - this.headYaw) * (1 - Math.exp(-5 * dt)));
+    this.head.rotation.y = this.headYaw;
+    // visual barrel pitch (negative = up, same convention as orient()); sys.aim owns the real lead
+    const pitch = clamp(-Math.asin(clamp(this.toPlayer.y, -1, 1)), -0.9, 0.3);
+    this.head.rotation.x = damp(this.head.rotation.x, pitch, 5, dt);
+
+    // LOS-gated 2-shot bursts through the shared fireMul / bolt-pool path (canFire = not warping +
+    // LOS + player alive + range), additionally gated on facing so the swing telegraphs the shot.
+    this.fireTimer -= dt;
+    if (this.fireTimer <= 0 && this.burstLeft === 0 && this.canFire(70)
+        && Math.abs(wrapAngle(ty - this.headYaw)) < 0.12) {
+      this.burstLeft = 2; this.burstTimer = 0;
+      this.fireTimer = (1.7 + Math.random() * 0.5) / this.sys.fireMul;
+    }
+    if (this.burstLeft > 0) {
+      this.burstTimer -= dt;
+      if (this.burstTimer <= 0 && !this.warping) {
+        this.burstTimer = 0.14; this.burstLeft--;
+        this.barrelIdx ^= 1;                             // alternate barrels
+        this.shoot(this.muzzles[this.barrelIdx], 45, 8, 0.55, false);
+        this.ctx.particles?.flash?.(_muzzle, this.color, 3, 0.08, 8);   // _muzzle still holds the shot origin
+      }
+    }
+  }
+  animate() {
+    // sensor-eye pulse: fast "targeting" flicker while a burst is live, calm pulse otherwise
+    const rate = this.burstLeft > 0 ? 14 : 3.5;
+    this.coreMat.color.set(this.def.color).multiplyScalar(2.2 + Math.sin(this.sys.time * rate + this.id) * 0.9);
+  }
+}
+
+// ---------------------------------------------------------------- Foundry Warden (V12 Phase C, STORY-ONLY BOSS)
+// A ~6 m walker fought inside world.story.bossArena, spawned ONLY via spawnWarden() (non-pooled:
+// recycle() calls teardown() instead of pooling, which fully removes the mesh and disposes the
+// per-instance materials).  Its health is THREE sequential weak-point structures registered via
+// the internal structure machinery; their positions are copied from body anchors EVERY frame, and
+// only the CURRENT phase's structure exists in `list` (the next registers on transition), so
+// exactly one part of the boss is ever damageable.  The hull itself is unhittable by design
+// (DEFS radius ≈ 0 + the no-op takeDamage below) — hits on a weak point still flash the whole
+// body via onWeakDamaged, so feedback stays readable.  It rides the shared Enemy.update pipeline
+// (LOS sampling, flash/unflash) and counts in threatCount()/aliveCount() like any hostile.
+//
+// Binding phase flow (numbers in the WARDEN_* block):
+//   rise (1.7 s, heavy fx) → P1 LEG ARMOR: volleys (3×14 dmg / 2.2 s) + telegraphed stomp
+//   (grounded-only 24 dmg r 7 when the player closes within 6 m) → 2 s stagger + roar →
+//   P2 THRUSTERS (back, 4.5 m up): adds the ~8 s jet-hop slam (crouch + jet-glow telegraph,
+//   grounded-only 30 dmg r 8 landing shock) and the anti-hover beam (airborne > 1.2 s in the
+//   arena → 'wardenBeam' charge → 6 dmg / 0.4 s until the player touches ground) → stagger,
+//   thrusters detonate, hops stop → P3 CORE (chest, glowing): speed 2.5, volley cadence ×2,
+//   periodic ground ring-nova (grounded-only 18 dmg, expands to r 10 — jump it) → collapse +
+//   staged explosions → onDefeated().  onPhase(n) fires at each phase START (n = 1, 2, 3) —
+//   the per-phase dropship adds (P2: 3 rippers, P3: 3 rippers + 1 grunt) are story.js's job.
+class Warden extends Walker {
+  constructor(sys) {
+    super(sys, 'warden');
+    this.cfg = null;
+    this.disposed = false;
+    this.state = 'rise';
+    this.phase = 0;
+    this.weakPoint = null;
+    this.wpArmed = [];
+  }
+
+  build(assets) {
+    const { g, trimMat } = assets;
+    this.footOffset = 3.75;
+    this.hull = new THREE.Mesh(g.wardenHull, this.bodyMat);
+    this.hull.castShadow = true;
+    this.legL = new THREE.Mesh(g.wardenLeg, this.bodyMat);
+    this.legL.position.set(-0.95, -1.15, 0);
+    this.legR = new THREE.Mesh(g.wardenLeg, this.bodyMat);
+    this.legR.position.set(0.95, -1.15, 0);
+    this.legL.castShadow = this.legR.castShadow = true;
+    this.hull.add(new THREE.Mesh(g.wardenTrim, trimMat.warden));
+    // arm-cannon muzzles (shoot() reads world positions; muzzles[0] also anchors the beam)
+    this.muzzles = [];
+    for (const x of [1.95, -1.95]) {
+      const m = new THREE.Object3D();
+      m.position.set(x, 0.35, 2.5);
+      this.hull.add(m);
+      this.muzzles.push(m);
+    }
+    // weak-point glow visuals — per-instance materials so each phase pulses independently
+    this.legMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(this.def.color), toneMapped: false });
+    const plateL = new THREE.Mesh(g.wardenLegPlate, this.legMat);
+    plateL.position.set(0, -1.15, 0.48);
+    const plateR = new THREE.Mesh(g.wardenLegPlate, this.legMat);
+    plateR.position.set(0, -1.15, 0.48);
+    this.legL.add(plateL); this.legR.add(plateR);
+    this.thrustMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(this.def.color), toneMapped: false,
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    this.thrustMesh = new THREE.Mesh(g.wardenThrust, this.thrustMat);
+    this.hull.add(this.thrustMesh);
+    this.core = new THREE.Mesh(g.wardenCore, this.coreMat);
+    this.core.position.set(0, -0.25, 1.2);
+    this.hull.add(this.core);
+    this.mesh.add(this.hull, this.legL, this.legR);
+    this.addEngine(assets, 0, 0.75, -2.1, 2.2);          // jet-backpack glow (slam telegraph/ascent)
+    this.engine.scale.setScalar(0.001);
+    this.strideRate = 0.9;
+    // weak-point anchors: world positions are copied onto the tracked structures every frame.
+    // Local offsets put them at the binding heights (feet 3.75 below origin): leg armor at
+    // ground + 1.5, thrusters on the back at ground + 4.5, core in the chest at ground + 3.5.
+    this.wpAnchors = [new THREE.Object3D(), new THREE.Object3D(), new THREE.Object3D()];
+    this.wpAnchors[0].position.set(0, -2.25, 0.35); this.mesh.add(this.wpAnchors[0]);
+    this.wpAnchors[1].position.set(0, 0.75, -1.6);  this.hull.add(this.wpAnchors[1]);
+    this.wpAnchors[2].position.set(0, -0.25, 1.2);  this.hull.add(this.wpAnchors[2]);
+    // world-space effect meshes: anti-hover beam + ground ring-nova (scene-rooted, hidden)
+    this.beamMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(this.def.color).multiplyScalar(2.6), toneMapped: false,
+      transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    this.beamMesh = new THREE.Mesh(g.wardenBeamGeo, this.beamMat);
+    this.beamMesh.visible = false;
+    this.beamMesh.frustumCulled = false;
+    this.ringMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(this.def.color).multiplyScalar(2.4), toneMapped: false,
+      transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.ringMesh = new THREE.Mesh(g.wardenRing, this.ringMat);
+    this.ringMesh.visible = false;
+    this.ringMesh.frustumCulled = false;
+    this.ctx.scene.add(this.beamMesh, this.ringMesh);
+  }
+
+  /** The hull is armor: ALL boss damage goes through the registered weak-point structure (splash
+   *  included — the structure is in `list`, so damageRadius reaches it).  Keeping this a no-op
+   *  (rather than radius-0 alone) also disarms the pierce loops' `radius || 1` fallback sphere. */
+  takeDamage() {}
+
+  /** Boss init — called by spawnWarden() right after spawn(center, true).  `cfg` supplies
+   *  { center, radius, onPhase, onDefeated, registerStructure, onRemoved }. */
+  beginBoss(cfg) {
+    this.cfg = cfg;
+    this.arenaCenter = new THREE.Vector3(cfg.center.x, cfg.center.y, cfg.center.z);   // copy: caller scratch
+    this.arenaRadius = cfg.radius;
+    // find the yard floor under the arena centre (fallback: the centre's own y)
+    let gy = this.arenaCenter.y;
+    const world = this.ctx.world;
+    if (world?.raycast) {
+      _probe.set(this.arenaCenter.x, this.arenaCenter.y + 6, this.arenaCenter.z);
+      const hit = world.raycast(_probe, DOWN, 40);
+      if (hit) gy = hit.point.y;
+    }
+    this.riseBaseY = gy + this.footOffset;
+    this.position.set(this.arenaCenter.x, this.riseBaseY - WARDEN_RISE_DEPTH, this.arenaCenter.z);
+    this.velocity.set(0, 0, 0);
+    this.state = 'rise'; this.riseT = 0; this.riseFxT = 0;
+    this.phase = 0;
+    this.weakPoint = null;
+    this.disposed = false;
+    this.moveSpeed = this.def.speed;
+    this.volleyCd = WARDEN_VOLLEY_CD;
+    this.volleyLeft = 0; this.volleyTimer = 0; this.armIdx = 0;
+    this.fireTimer = 2;
+    this.stompT = 0; this.stompCd = 2; this.stompSide = 1;
+    this.slamState = 'idle'; this.slamCd = 0; this.crouchT = 0; this.slamDisabled = false;
+    this.beamState = 'idle'; this.beamT = 0; this.beamTick = 0; this.playerAirT = 0;
+    this.novaState = 'idle'; this.novaCd = 0; this.novaT = 0; this.novaHit = false;
+    this.staggerT = 0; this.dieT = 0; this.dieBoomT = 0; this.defeatedDone = false;
+    this.legsDead = false; this.thrustersDead = false;
+    this.thrustMesh.visible = true;
+    // emergence fx: roar + flash + dust ring at the pit (the 3 s assembly warning is story's beat)
+    _jetP.set(this.arenaCenter.x, gy + 0.3, this.arenaCenter.z);
+    this.ctx.audio?.play?.('wardenRoar', { pos: _jetP });
+    this.ctx.particles?.flash?.(_jetP, this.color, 9, 0.3, 26);
+    this.ctx.particles?.ring?.(_jetP, this.color, 9, 0.6);
+    this.ctx.particles?.emit?.({ pos: _jetP, count: 50, spread: 1.6, speed: 8, life: 0.8, size: 0.5, color: this.color, drag: 2 });
+  }
+
+  // ---- per-frame brain (replaces Walker.think entirely)
+  think(dt) {
+    const world = this.ctx.world, pl = this.ctx.player, pos = this.position, vel = this.velocity;
+    const plAlive = pl && pl.alive !== false;
+
+    if (this.state === 'rise') { this.updateRise(dt); return; }
+    if (this.state === 'dying') { this.updateDying(dt); return; }
+
+    // Safety net (V14.1): the boss can NEVER leave the fight. A slam launched at a player who then
+    // falls into the camp moat (or any physics mishap) used to drop the Warden off the world with
+    // no kill-plane handling — it simply fell forever and "disappeared". Snap it home instead.
+    {
+      const C0 = this.arenaCenter;
+      // Trigger just below the ARENA FLOOR (not the kill plane): if a slam landing ever tunnels the
+      // yard slab, the down-ray degenerates inside the mesa (distance 0 → rejected) and the boss
+      // would sink 30 m before a kill-plane net could notice. riseBaseY is the arena ground.
+      if (pos.y < this.riseBaseY - 4 ||
+          Math.hypot(pos.x - C0.x, pos.z - C0.z) > this.arenaRadius + 12) {
+        pos.set(C0.x, this.riseBaseY + this.footOffset + 0.1, C0.z);
+        vel.set(0, 0, 0);
+        this.hopping = false;
+        if (this.slamState !== 'idle') this.slamState = 'idle';
+        this.ctx.particles?.warp?.(pos, this.color);
+        this.ctx.audio?.play?.('warpIn', { pos, volume: 0.8 });
+      }
+    }
+
+    // ---- ground: snap ≤ SNAP_DIST while descending, else gravity (Walker.think's pattern)
+    const wasGrounded = this.grounded;
+    this.grounded = false;
+    if (vel.y <= 0.01 && world?.raycast) {
+      const fall = (-vel.y + GRAVITY * dt) * dt;
+      const hit = world.raycast(pos, DOWN, this.footOffset + Math.max(SNAP_DIST, fall));
+      if (hit && hit.normal.y > 0.5 && hit.distance >= this.footOffset - 0.6) {
+        pos.y = hit.point.y + this.footOffset;
+        this.grounded = true;
+      }
+    }
+    if (this.grounded) {
+      if (!wasGrounded) this.touchDown();
+      if (vel.y < 0) vel.y = 0;
+    } else {
+      vel.y = Math.max(vel.y - GRAVITY * dt, -TERMINAL);
+    }
+
+    if (this.state === 'stagger') {
+      this.staggerT -= dt;
+      vel.x *= Math.max(0, 1 - 6 * dt); vel.z *= Math.max(0, 1 - 6 * dt);
+      pos.addScaledVector(vel, dt);
+      if (this.staggerT <= 0) this.enterPhase(this.phase + 1);
+      this.trackWeakPoint();
+      return;
+    }
+
+    // ---- slam flight: ballistic, light steering only (the walker hop machinery scaled up).
+    // Landing is caught by the ground snap above → touchDown() → slamImpact().
+    if (this.slamState === 'air') {
+      this.updateSlamAir(dt, world);
+      if (this.phase >= 2) this.updateBeam(dt, pl, plAlive);
+      this.trackWeakPoint();
+      return;
+    }
+
+    // horizontal bearing to the player's feet
+    _dir.set(pl.feet.x - pos.x, 0, pl.feet.z - pos.z);
+    const hd = Math.hypot(_dir.x, _dir.z);
+    if (hd > 1e-4) { _dir.x /= hd; _dir.z /= hd; } else _dir.set(0, 0, 1);
+
+    // ---- stalking: close on the player, stand inside stomp range; frozen during telegraphs
+    let want = 0;
+    if (plAlive && this.grounded && this.stompT <= 0 && this.slamState === 'idle'
+        && this.novaState !== 'charge' && hd > 6.2) want = this.moveSpeed;
+    _acc.set((_dir.x * want - vel.x) * WARDEN_ACCEL, 0, (_dir.z * want - vel.z) * WARDEN_ACCEL);
+    // chest-height pushOut so the boss skirts the arena cover blocks instead of clipping them
+    if (world?.pushOut) {
+      _probe.set(pos.x, pos.y + 0.4, pos.z);
+      world.pushOut(_probe, 2.4, _push);
+      const plen = _push.length();
+      if (plen > 1e-5) {
+        _acc.x += _push.x * 8; _acc.z += _push.z * 8;
+        if (plen > 1.0) {
+          const k = (plen - 1.0) / plen;
+          pos.x += _push.x * k; pos.z += _push.z * k;    // horizontal resolve only — snap owns Y
+        }
+      }
+    }
+    vel.x += _acc.x * dt; vel.z += _acc.z * dt;
+    const hs = Math.hypot(vel.x, vel.z);
+    let cap = this.moveSpeed * 1.1;
+    if (hs > cap) { cap = Math.max(cap, hs - 30 * dt); vel.x *= cap / hs; vel.z *= cap / hs; }
+    pos.addScaledVector(vel, dt);
+    this.clampArena(pos);
+
+    // ---- attacks
+    if (this.stompCd > 0) this.stompCd -= dt;
+    this.updateStomp(dt, pl, plAlive, hd);
+    this.updateVolley(dt);
+    if (this.phase === 2 && !this.slamDisabled) this.updateSlam(dt, pl, plAlive, hd);
+    if (this.phase >= 2) this.updateBeam(dt, pl, plAlive);
+    if (this.phase === 3) this.updateNova(dt, pl, plAlive);
+
+    this.orientWalker(dt);
+    this.trackWeakPoint();
+  }
+
+  /** Keep the boss inside arena radius + WARDEN_ARENA_SLACK (binding roam bound). */
+  clampArena(pos) {
+    const C = this.arenaCenter;
+    const dx = pos.x - C.x, dz = pos.z - C.z;
+    const d = Math.hypot(dx, dz), max = this.arenaRadius + WARDEN_ARENA_SLACK;
+    if (d > max && d > 1e-4) { const k = max / d; pos.x = C.x + dx * k; pos.z = C.z + dz * k; }
+  }
+
+  /** Copy the current weak-point anchor's world position onto its structure (tracks the body). */
+  trackWeakPoint() {
+    const wp = this.weakPoint;
+    if (!wp || !wp.alive || this.phase < 1) { if (this.wpMarker) this.wpMarker.visible = false; return; }
+    this.wpAnchors[this.phase - 1].getWorldPosition(wp.position);
+    // V14.1: unmistakable "shoot HERE" beacon — a pulsing HDR diamond bobbing over the live weak point.
+    if (!this.wpMarker) {
+      const T = this.ctx.THREE ?? THREE;
+      this.wpMarker = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.42),
+        new THREE.MeshBasicMaterial({ color: new THREE.Color(5, 1.1, 1.5), transparent: true, opacity: 0.9,
+          blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }),
+      );
+      this.wpMarker.renderOrder = 3;
+      this.ctx.scene.add(this.wpMarker);
+    }
+    const t = this.sys.time;
+    this.wpMarker.visible = true;
+    this.wpMarker.position.set(wp.position.x, wp.position.y + wp.radius + 0.8 + Math.sin(t * 3.1) * 0.18, wp.position.z);
+    this.wpMarker.rotation.y = t * 2.2;
+    this.wpMarker.scale.setScalar(0.85 + 0.25 * Math.sin(t * 6));
+  }
+
+  // ---- rise out of the assembly pit
+  updateRise(dt) {
+    this.riseT += dt;
+    const k = Math.min(1, this.riseT / WARDEN_RISE_T);
+    const e = 1 - (1 - k) * (1 - k);                     // ease-out climb
+    this.position.y = this.riseBaseY - WARDEN_RISE_DEPTH * (1 - e);
+    this.riseFxT -= dt;
+    if (this.riseFxT <= 0) {                            // debris/dust boiling off the pit rim
+      this.riseFxT = 0.09;
+      _jetP.set(
+        this.position.x + (Math.random() - 0.5) * 5,
+        this.riseBaseY - this.footOffset + 0.25,
+        this.position.z + (Math.random() - 0.5) * 5,
+      );
+      this.ctx.particles?.emit?.({ pos: _jetP, count: 6, spread: 1, speed: 5, life: 0.5, size: 0.4, color: this.color, drag: 2.5 });
+    }
+    this.orientWalker(dt);                              // velocity ≈ 0 → faces the player
+    if (k >= 1) {
+      this.position.y = this.riseBaseY;
+      this.grounded = true;
+      this.enterPhase(1);
+    }
+  }
+
+  /** Phase START (1, 2, 3): register that phase's weak-point structure and fire onPhase —
+   *  story spawns the binding dropship adds from that hook.  P3 applies the limp + double rate. */
+  enterPhase(n) {
+    this.phase = n;
+    this.state = 'fight';
+    if (n === 3) { this.moveSpeed = WARDEN_SPEED_P3; this.volleyCd = WARDEN_VOLLEY_CD / 2; }
+    this.fireTimer = 1.2;
+    this.stompCd = 1;
+    this.slamCd = 3;                                    // P2: first slam a few seconds in
+    this.novaCd = 3.5;                                  // P3: first nova a few seconds in
+    const def = WARDEN_PHASES[n - 1];
+    this.wpAnchors[n - 1].getWorldPosition(_spawnPos);  // registerStructure copies `position`
+    const self = this;
+    this.weakPoint = this.cfg.registerStructure({
+      position: _spawnPos, radius: def.r, hp: def.hp, scoreValue: def.score, label: def.label,
+      onDamaged: () => { if (!self.disposed) self.onWeakDamaged(); },
+      onDestroyed: () => { if (!self.disposed) self.onWeakDown(n); },
+    });
+    try { this.cfg.onPhase?.(n); } catch (err) { console.error('[enemies] warden onPhase', err); }
+  }
+
+  /** Weak-point hit feedback: flash the WHOLE body (the shared flashT/unflash path restores). */
+  onWeakDamaged() {
+    this.flashT = FLASH_TIME;
+    this.bodyMat.emissive.setRGB(1, 1, 1);
+    this.bodyMat.emissiveIntensity = 2.2;
+  }
+
+  /** Weak point n (1-based) destroyed → phase fx + 2 s stagger/roar, or the P3 collapse. */
+  onWeakDown(n) {
+    this.weakPoint = null;
+    this.wpAnchors[n - 1].getWorldPosition(_jetP);
+    this.ctx.particles?.explode?.(_jetP, this.color, n === 3 ? 3 : 2);
+    this.ctx.particles?.flash?.(_jetP, this.color, 8, 0.2, 22);
+    this.ctx.audio?.play?.(n === 3 ? 'explosionBig' : 'explosion', { pos: _jetP });
+    if (n === 1) this.legsDead = true;                  // blackened plates (animate)
+    if (n === 2) {                                      // thrusters detonate — hops stop for good
+      this.thrustersDead = true;
+      this.slamDisabled = true;
+      this.thrustMesh.visible = false;
+      if (this.engine) this.engine.scale.setScalar(0.001);
+      if (this.slamState !== 'idle') { this.slamState = 'idle'; this.hopping = false; }   // mid-leap: fall ballistically, no shock
+      this.ctx.particles?.explode?.(_jetP, this.color, 2.4);
+      this.ctx.audio?.play?.('explosionBig', { pos: _jetP, volume: 0.9 });
+    }
+    if (n === 3) { this.beginCollapse(); return; }
+    this.state = 'stagger';
+    this.staggerT = WARDEN_STAGGER_T;
+    this.stompT = 0; this.volleyLeft = 0;
+    this.endBeam();
+    this.novaState = 'idle'; this.ringMesh.visible = false;
+    if (this.slamState !== 'idle') { this.slamState = 'idle'; this.hopping = false; }
+    this.ctx.audio?.play?.('wardenRoar', { pos: this.position });
+  }
+
+  // ---- landing (ground-snap transition): slam impact or a plain dust touch-down
+  touchDown() {
+    if (this.slamState === 'air') { this.slamImpact(); return; }
+    _jetP.set(this.position.x, this.position.y - this.footOffset + 0.1, this.position.z);
+    this.ctx.particles?.emit?.({ pos: _jetP, count: 12, spread: 1.4, speed: 4, life: 0.4, size: 0.35, color: this.color, drag: 3 });
+  }
+
+  // ---- stomp: telegraphed foot-raise, then a grounded-only radial shock (jump over it)
+  updateStomp(dt, pl, plAlive, hd) {
+    if (this.stompT > 0) {
+      this.stompT -= dt;
+      if (this.stompT > 0) return;
+      _jetP.set(this.position.x, this.position.y - this.footOffset + 0.15, this.position.z);
+      this.ctx.audio?.play?.('wardenStomp', { pos: _jetP });
+      this.ctx.particles?.ring?.(_jetP, this.color, WARDEN_STOMP_R, 0.4);
+      this.ctx.particles?.emit?.({ pos: _jetP, count: 26, spread: 1, speed: 7, life: 0.5, size: 0.4, color: this.color, drag: 2.5 });
+      this.ctx.particles?.flash?.(_jetP, this.color, 6, 0.12, 16);
+      if (plAlive && pl.onGround) {                     // GROUNDED only — jumping over it is the counter
+        const dx = pl.feet.x - _jetP.x, dz = pl.feet.z - _jetP.z;
+        if (Math.hypot(dx, dz) < WARDEN_STOMP_R && Math.abs(pl.feet.y - _jetP.y) < 3) pl.takeDamage(WARDEN_STOMP_DMG, _jetP);
+      }
+      this.stompCd = WARDEN_STOMP_CD;
+      return;
+    }
+    if (plAlive && this.grounded && this.stompCd <= 0 && this.slamState === 'idle'
+        && this.novaState !== 'charge' && hd < WARDEN_STOMP_TRIGGER) {
+      this.stompT = WARDEN_STOMP_RAISE;                 // clearly telegraphed foot-raise (animate)
+      this.stompSide = -this.stompSide;
+      this.ctx.audio?.play?.('enemyJet', { pos: this.position, volume: 0.5, pitch: 0.7 });   // hydraulic wind-up
+    }
+  }
+
+  // ---- arm-cannon volleys: 3 boss-tinted heavy bolts via the shared pool, alternating arms
+  updateVolley(dt) {
+    if (this.stompT > 0 || this.slamState !== 'idle') return;      // no fire mid-telegraph / mid-hop
+    this.fireTimer -= dt;
+    if (this.fireTimer <= 0 && this.volleyLeft === 0 && this.canFire(WARDEN_VOLLEY_RANGE)) {
+      this.volleyLeft = 3; this.volleyTimer = 0;
+      this.fireTimer = this.volleyCd * (0.9 + Math.random() * 0.2);
+    }
+    if (this.volleyLeft > 0) {
+      this.volleyTimer -= dt;
+      if (this.volleyTimer <= 0) {
+        this.volleyTimer = 0.16; this.volleyLeft--;
+        this.armIdx ^= 1;
+        this.shoot(this.muzzles[this.armIdx], 40, WARDEN_VOLLEY_DMG, 0.5, true);
+        this.ctx.particles?.flash?.(_muzzle, this.color, 5, 0.1, 14);   // _muzzle still holds the shot origin
+      }
+    }
+  }
+
+  // ---- jet-hop slam (phase 2): crouch + jet-glow telegraph → leap at the player → landing shock
+  updateSlam(dt, pl, plAlive, hd) {
+    if (this.slamState === 'crouch') {
+      this.crouchT -= dt;
+      if (this.crouchT <= 0) this.launchSlam(pl);
+      return;
+    }
+    this.slamCd -= dt;
+    if (this.slamCd <= 0 && plAlive && this.grounded && this.stompT <= 0 && hd > 7 && hd < 42) {
+      this.slamState = 'crouch';
+      this.crouchT = WARDEN_SLAM_TELE;
+      this.ctx.audio?.play?.('enemyJet', { pos: this.position, volume: 1, pitch: 0.8 });   // jet-glow spin-up
+    }
+  }
+
+  launchSlam(pl) {
+    const pos = this.position, vel = this.velocity;
+    const C = this.arenaCenter, maxR = Math.max(4, this.arenaRadius + WARDEN_ARENA_SLACK - 3);
+    let tx = pl.feet.x + pl.velocity.x * 0.25, tz = pl.feet.z + pl.velocity.z * 0.25, ty = pl.feet.y;
+    const cdx = tx - C.x, cdz = tz - C.z;
+    const cd = Math.hypot(cdx, cdz);
+    if (cd > maxR && cd > 1e-4) { tx = C.x + cdx / cd * maxR; tz = C.z + cdz / cd * maxR; }
+    let dy = ty + this.footOffset - pos.y;
+    if (dy > 7.5) { ty = pos.y - this.footOffset; dy = 0; }   // player hovering high: slam their ground shadow (the beam owns the air)
+    const vy = clamp((dy > 0 ? Math.sqrt(2 * GRAVITY * dy) : 0) + 9, 16, WARDEN_SLAM_VY);
+    const t = (vy + Math.sqrt(Math.max(0.5, vy * vy - 2 * GRAVITY * dy))) / GRAVITY;
+    const ddx = tx - pos.x, ddz = tz - pos.z;
+    const dist = Math.hypot(ddx, ddz);
+    const hs = Math.min(dist / Math.max(t, 0.25), 26);
+    if (dist > 1e-4) { vel.x = ddx / dist * hs; vel.z = ddz / dist * hs; }
+    vel.y = vy;
+    this.hopTarget.set(tx, ty + this.footOffset, tz);
+    this.slamState = 'air';
+    this.hopping = true;
+    this.grounded = false;
+    this.ctx.audio?.play?.('enemyJet', { pos, volume: 1, pitch: 0.7 });
+  }
+
+  /** Ballistic slam flight — Walker.updateHop's shape scaled up: light HORIZONTAL steering only,
+   *  never any vertical re-thrust; the ground snap in think() catches the landing. */
+  updateSlamAir(dt, world) {
+    const pos = this.position, vel = this.velocity;
+    _diff.set(this.hopTarget.x - pos.x, 0, this.hopTarget.z - pos.z);
+    const d = _diff.length();
+    if (d > 0.5) { vel.x += _diff.x / d * 8 * dt; vel.z += _diff.z / d * 8 * dt; }
+    const hs = Math.hypot(vel.x, vel.z);
+    if (hs > 26) { vel.x *= 26 / hs; vel.z *= 26 / hs; }
+    if (world?.pushOut) {
+      world.pushOut(pos, 2.0, _push);
+      const plen = _push.length();
+      if (plen > 1e-5) {
+        pos.addScaledVector(_push, 0.5);
+        const into = vel.dot(_push) / plen;
+        if (into < 0) vel.addScaledVector(_push, -into / plen * 0.8);
+      }
+    }
+    pos.addScaledVector(vel, dt);
+    if (vel.y > 0) {                                    // thrust fx while ascending
+      _jetP.set(pos.x, pos.y - this.footOffset * 0.4, pos.z);
+      this.ctx.particles?.jet?.(_jetP, DOWN, 2);
+    }
+    this.orientWalker(dt);
+  }
+
+  slamImpact() {
+    const pl = this.ctx.player;
+    this.slamState = 'idle';
+    this.hopping = false;
+    this.slamCd = WARDEN_SLAM_CD * (0.9 + Math.random() * 0.25);
+    _jetP.set(this.position.x, this.position.y - this.footOffset + 0.15, this.position.z);
+    this.ctx.audio?.play?.('wardenStomp', { pos: _jetP, volume: 1 });
+    this.ctx.particles?.ring?.(_jetP, this.color, WARDEN_SLAM_R, 0.5);
+    this.ctx.particles?.emit?.({ pos: _jetP, count: 40, spread: 1, speed: 9, life: 0.6, size: 0.45, color: this.color, drag: 2.2 });
+    this.ctx.particles?.flash?.(_jetP, this.color, 8, 0.15, 20);
+    if (pl && pl.alive !== false && pl.onGround) {      // grounded only — same jump counter as the stomp
+      const dx = pl.feet.x - _jetP.x, dz = pl.feet.z - _jetP.z;
+      if (Math.hypot(dx, dz) < WARDEN_SLAM_R && Math.abs(pl.feet.y - _jetP.y) < 3.5) pl.takeDamage(WARDEN_SLAM_DMG, _jetP);
+    }
+  }
+
+  // ---- anti-hover tracking beam (phase ≥ 2): airborne > 1.2 s in the arena → charge → ramping ticks
+  updateBeam(dt, pl, plAlive) {
+    const C = this.arenaCenter;
+    const inArena = plAlive
+      && Math.hypot(pl.feet.x - C.x, pl.feet.z - C.z) < this.arenaRadius + WARDEN_ARENA_SLACK;
+    const airborne = inArena && !pl.onGround;
+    if (!airborne) {                                    // touching ground (or leaving) breaks the lock
+      this.playerAirT = 0;
+      if (this.beamState !== 'idle') this.endBeam();
+      return;
+    }
+    this.playerAirT += dt;
+    if (this.beamState === 'idle') {
+      if (this.playerAirT >= WARDEN_BEAM_AIR_T) {
+        this.beamState = 'charge'; this.beamT = 0;
+        this.ctx.audio?.play?.('wardenBeam', { pos: this.position });   // the lock warning
+      }
+    } else if (this.beamState === 'charge') {
+      this.beamT += dt;
+      if (this.beamT >= WARDEN_BEAM_CHARGE) { this.beamState = 'lock'; this.beamTick = 0; }
+    } else {                                            // 'lock': 6 dmg per 0.4 s while airborne
+      this.beamTick -= dt;
+      if (this.beamTick <= 0) {
+        this.beamTick = WARDEN_BEAM_TICK;
+        pl.takeDamage(WARDEN_BEAM_DMG, this.position);
+        this.ctx.particles?.sparks?.(pl.position, UP, this.color);
+        this.ctx.particles?.flash?.(pl.position, this.color, 4, 0.1, 10);
+      }
+    }
+    if (this.beamState !== 'idle') this.updateBeamMesh(pl);
+  }
+
+  updateBeamMesh(pl) {
+    const m = this.beamMesh;
+    this.muzzles[0].getWorldPosition(_muzzle);
+    _dd.subVectors(pl.position, _muzzle);
+    const len = _dd.length();
+    if (len < 1e-3) { m.visible = false; return; }
+    m.visible = true;
+    m.position.copy(_muzzle).addScaledVector(_dd, 0.5);
+    m.lookAt(pl.position);
+    const lock = this.beamState === 'lock';
+    const w = lock ? 0.26 + Math.sin(this.sys.time * 31) * 0.05 : 0.07 + Math.random() * 0.04;
+    m.scale.set(w, w, len);
+    this.beamMat.opacity = lock ? 0.85 : 0.4 + Math.random() * 0.25;
+  }
+
+  endBeam() {
+    this.beamState = 'idle';
+    this.beamT = 0;
+    this.playerAirT = 0;                 // never carry stale airtime across staggers/phases (early-lock fix)
+    this.beamMesh.visible = false;
+  }
+
+  // ---- ground ring-nova (phase 3): charge-up core glow → expanding flat ring, jump the front
+  updateNova(dt, pl, plAlive) {
+    if (this.novaState === 'idle') {
+      this.novaCd -= dt;
+      if (this.novaCd <= 0 && plAlive && this.grounded && this.slamState === 'idle') {
+        this.novaState = 'charge'; this.novaT = 0;
+        this.ctx.audio?.play?.('wardenBeam', { pos: this.position, volume: 0.8, pitch: 0.7 });   // charge whine (own voice — 'railCharge' is voice-tracked as the player's)
+      }
+    } else if (this.novaState === 'charge') {
+      this.novaT += dt;                                 // animate flares the core meanwhile
+      if (this.novaT >= WARDEN_NOVA_CHARGE) {
+        this.novaState = 'ring'; this.novaT = 0; this.novaHit = false;
+        this.novaX = this.position.x; this.novaZ = this.position.z;
+        this.novaY = this.position.y - this.footOffset + 0.12;
+        this.ringMesh.position.set(this.novaX, this.novaY, this.novaZ);
+        this.ringMesh.scale.set(0.05, 1, 0.05);
+        this.ringMesh.visible = true;
+        this.ctx.audio?.play?.('wardenStomp', { pos: this.ringMesh.position, volume: 0.9, pitch: 1.25 });
+        this.ctx.particles?.flash?.(this.ringMesh.position, this.color, 7, 0.15, 18);
+      }
+    } else {                                            // 'ring': linear front — timing the jump is readable
+      this.novaT += dt;
+      const k = Math.min(1, this.novaT / WARDEN_NOVA_EXPAND);
+      const r = WARDEN_NOVA_R * k;
+      this.ringMesh.scale.set(Math.max(0.05, r), 1, Math.max(0.05, r));
+      this.ringMat.opacity = 0.95 * (1 - k * 0.55);
+      if (!this.novaHit && plAlive && pl.onGround) {    // grounded only — the front passes under a jump
+        const pd = Math.hypot(pl.feet.x - this.novaX, pl.feet.z - this.novaZ);
+        if (Math.abs(pd - r) < 1.1 && Math.abs(pl.feet.y - this.novaY) < 3) {
+          this.novaHit = true;
+          pl.takeDamage(WARDEN_NOVA_DMG, this.ringMesh.position);
+        }
+      }
+      if (k >= 1) {
+        this.novaState = 'idle';
+        this.novaCd = WARDEN_NOVA_CD * (0.85 + Math.random() * 0.3);
+        this.ringMesh.visible = false;
+      }
+    }
+  }
+
+  // ---- death collapse: topple + staged explosions → final blast → onDefeated → removal
+  beginCollapse() {
+    this.state = 'dying';
+    this.dieT = 0; this.dieBoomT = 0;
+    this.dieBaseY = this.position.y;
+    this.defeatedDone = false;
+    this.endBeam();
+    this.ringMesh.visible = false;
+    this.novaState = 'idle';
+    this.stompT = 0; this.volleyLeft = 0;
+    this.slamState = 'idle'; this.hopping = false;
+    if (this.engine) this.engine.scale.setScalar(0.001);
+    this.ctx.audio?.play?.('wardenRoar', { pos: this.position, pitch: 0.75 });
+  }
+
+  updateDying(dt) {
+    this.dieT += dt;
+    const pos = this.position, vel = this.velocity;
+    vel.x *= Math.max(0, 1 - 4 * dt); vel.z *= Math.max(0, 1 - 4 * dt); vel.y = 0;
+    pos.x += vel.x * dt; pos.z += vel.z * dt;
+    const k = Math.min(1, this.dieT / 1.6);
+    const e = k * k;                                    // accelerating topple
+    _euler.set(1.15 * e, this.yawA, 0.18 * e);
+    this.mesh.quaternion.setFromEuler(_euler);
+    pos.y = this.dieBaseY - 1.3 * e;
+    this.dieBoomT -= dt;
+    if (this.dieT < 1.9 && this.dieBoomT <= 0) {        // staged explosions crawling over the hull
+      this.dieBoomT = 0.32;
+      _jetP.set(
+        pos.x + (Math.random() - 0.5) * 3.4,
+        pos.y + (Math.random() - 0.5) * 2.6,
+        pos.z + (Math.random() - 0.5) * 3,
+      );
+      this.ctx.particles?.explode?.(_jetP, this.color, 1.6);
+      this.ctx.audio?.play?.('explosion', { pos: _jetP, volume: 0.9 });
+    }
+    if (this.dieT >= 2.3 && !this.defeatedDone) {       // final blast — story stages the factory detonation
+      this.defeatedDone = true;
+      this.ctx.particles?.explode?.(pos, this.color, 4);
+      this.ctx.particles?.ring?.(pos, this.color, 14, 0.7);
+      this.ctx.particles?.flash?.(pos, this.color, 10, 0.3, 30);
+      this.ctx.audio?.play?.('explosionBig', { pos });
+      this.mesh.visible = false;
+      try { this.cfg.onDefeated?.(); } catch (err) { console.error('[enemies] warden onDefeated', err); }
+      this.alive = false;                               // death compaction → recycle → teardown()
+    }
+  }
+
+  // ---- abort / removal
+  /** Silent mid-fight reset (death/abort): Warden gone, weak-point structure unregistered, no
+   *  fx/events/score.  Safe to call at any time OUTSIDE the enemies update loop (story/main call
+   *  sites); enemies.clear() reaches the same teardown through recycle() if this never runs. */
+  abortBoss() {
+    if (this.disposed) return;
+    const l = this.sys.list;
+    if (this.weakPoint) {
+      this.weakPoint.alive = false;
+      const i = l.indexOf(this.weakPoint);
+      if (i >= 0) { l[i] = l[l.length - 1]; l.pop(); }
+      this.weakPoint = null;
+    }
+    const i = l.indexOf(this);
+    if (i >= 0) { l[i] = l[l.length - 1]; l.pop(); }
+    this.teardown();
+  }
+
+  /** Full removal of everything this boss owns (non-pooled): mesh out of the scene, per-instance
+   *  materials disposed, any still-registered weak point silently dropped.  Idempotent. */
+  teardown() {
+    if (this.wpMarker) {
+      this.ctx.scene.remove(this.wpMarker);
+      this.wpMarker.geometry.dispose(); this.wpMarker.material.dispose();
+      this.wpMarker = null;
+    }
+    if (this.disposed) return;
+    this.disposed = true;
+    this.alive = false; this.spawned = false;
+    if (this.weakPoint) { this.weakPoint.alive = false; this.weakPoint = null; }
+    this.mesh.visible = false;
+    this.beamMesh.visible = false;
+    this.ringMesh.visible = false;
+    this.ctx.scene.remove(this.mesh, this.beamMesh, this.ringMesh);
+    this.bodyMat.dispose(); this.coreMat.dispose();
+    this.legMat.dispose(); this.thrustMat.dispose();
+    this.beamMat.dispose(); this.ringMat.dispose();
+    try { this.cfg?.onRemoved?.(this); } catch (err) { /* removal must never throw */ }
+  }
+
+  // ---- visuals: heavy gait, telegraph poses, weak-point glows, jet flare
+  animate(dt) {
+    const t = this.sys.time;
+    const accent = this.def.color;
+    if (this.state === 'dying') {
+      this.coreMat.color.set(accent).multiplyScalar(0.4 + Math.random() * 0.5);   // dying core sputter
+      return;
+    }
+    const hs = Math.hypot(this.velocity.x, this.velocity.z);
+    if (this.state === 'rise') {                        // legs locked straight while emerging
+      this.legL.rotation.x = damp(this.legL.rotation.x, 0, 8, dt);
+      this.legR.rotation.x = damp(this.legR.rotation.x, 0, 8, dt);
+    } else if (this.grounded && !this.hopping) {
+      // slow heavy walk cycle with audible footfalls on each leg-swing crossover
+      const prevS = Math.sin(this.walkPhase);
+      this.walkPhase += dt * (1.1 + hs * 0.85);
+      const s = Math.sin(this.walkPhase);
+      const amp = clamp(hs / this.moveSpeed, 0, 1) * 0.5;
+      this.legL.rotation.x = s * amp;
+      this.legR.rotation.x = -s * amp;
+      this.hull.position.y = Math.abs(Math.cos(this.walkPhase)) * 0.12 * amp;
+      if (amp > 0.12 && Math.sign(prevS) !== Math.sign(s)) {
+        _jetP.set(this.position.x, this.position.y - this.footOffset + 0.1, this.position.z);
+        this.ctx.audio?.play?.('wardenStomp', { pos: _jetP, volume: 0.22, pitch: 1.35 });
+        this.ctx.particles?.emit?.({ pos: _jetP, count: 4, spread: 0.8, speed: 2.5, life: 0.3, size: 0.3, color: this.color, drag: 3 });
+      }
+    } else {                                            // airborne: tuck for the leap
+      this.legL.rotation.x = damp(this.legL.rotation.x, -0.5, 6, dt);
+      this.legR.rotation.x = damp(this.legR.rotation.x, 0.3, 6, dt);
+    }
+    // telegraph poses override the cycle
+    if (this.stompT > 0) {                              // foot-raise: near leg lifts high, then slams
+      const leg = this.stompSide > 0 ? this.legR : this.legL;
+      leg.rotation.x = -1.05 * Math.min(1, (1 - this.stompT / WARDEN_STOMP_RAISE) * 1.7);
+    }
+    if (this.slamState === 'crouch') {                  // crouch: hull sinks, knees bend, jets flare
+      const k = 1 - this.crouchT / WARDEN_SLAM_TELE;
+      this.hull.position.y = -0.55 * k;
+      this.legL.rotation.x = 0.5 * k;
+      this.legR.rotation.x = 0.5 * k;
+    }
+    if (this.state === 'stagger') {                     // reeling dip + shudder between phases
+      const sway = Math.sin(clamp(1 - this.staggerT / WARDEN_STAGGER_T, 0, 1) * Math.PI);
+      this.hull.position.y = -0.35 * sway;
+      this.hull.rotation.z = Math.sin(t * 9) * 0.06 * sway;
+    } else {
+      this.hull.rotation.z = damp(this.hull.rotation.z, 0, 8, dt);
+    }
+    // jet-backpack glow: big during the crouch telegraph and slam ascent, off otherwise
+    if (this.engine) {
+      let es = 0.001;
+      if (this.slamState === 'crouch') es = this.engineBase * (1.2 + Math.sin(t * 30) * 0.3);
+      else if (this.slamState === 'air' && this.velocity.y > 0) es = this.engineBase * (1.5 + Math.sin(t * 28) * 0.25);
+      this.engine.scale.set(es, es, es * 1.4);
+    }
+    // weak-point glows: the CURRENT phase pulses hot, the rest stay dim; dead parts go dark
+    const pulse = 0.5 + 0.5 * Math.sin(t * 7 + this.id);
+    if (this.legsDead) this.legMat.color.setRGB(0.06, 0.045, 0.05);
+    else this.legMat.color.set(accent).multiplyScalar(this.phase === 1 ? 2 + pulse * 2.6 : 0.55);
+    if (!this.thrustersDead) this.thrustMat.color.set(accent).multiplyScalar(this.phase === 2 ? 2.2 + pulse * 2.6 : 0.7);
+    let coreK = this.phase === 3 ? 2.4 + pulse * 2.8 : 0.8 + pulse * 0.35;
+    if (this.novaState === 'charge') coreK = 2.5 + (this.novaT / WARDEN_NOVA_CHARGE) * 7;   // nova charge-up
+    this.coreMat.color.set(accent).multiplyScalar(coreK);
+  }
+}
+
 // ---------------------------------------------------------------- dropship (V2)
 // NOT an enemy: no health, not raycastable, never in `list`.  Flies in from ~280 m out, hovers
 // over a landing spot, unloads its squad one walker at a time, then climbs out and despawns.
@@ -1364,7 +2565,10 @@ class Dropship {
       const k = 1 - Math.exp(-0.9 * dt);
       vel.x += (_steer.x - vel.x) * k; vel.y += (_steer.y - vel.y) * k; vel.z += (_steer.z - vel.z) * k;
       pos.addScaledVector(vel, dt);
-      if (this.t > 12 || Math.hypot(pos.x, pos.z) > 320) { this.active = false; this.group.visible = false; }
+      // departure distance is measured from the landing spot (not the world origin) so V8 story-zone
+      // ships (spots at x ≈ +1400) fly a real exit leg instead of despawning on the first 'out' frame;
+      // for survival spots (≤ ~95 m from origin) the t > 12 cap keeps the visible behaviour the same
+      if (this.t > 12 || Math.hypot(pos.x - this.hoverPos.x, pos.z - this.hoverPos.z) > 320) { this.active = false; this.group.visible = false; }
     }
     // face travel, bank into turns
     const hs = Math.hypot(vel.x, vel.z);
@@ -1395,18 +2599,22 @@ class Dropship {
   }
 }
 
-const CTORS = { drone: Drone, seeker: Seeker, sentinel: Sentinel, wraith: Wraith, grunt: Grunt, brute: Brute };
+const CTORS = { drone: Drone, seeker: Seeker, sentinel: Sentinel, wraith: Wraith, grunt: Grunt, brute: Brute, ripper: Ripper, turret: Turret };
 
 // ================================================================ factory
 export function createEnemies(ctx) {
   const assets = buildAssets();
   const list = [];
-  const pools = { drone: [], seeker: [], sentinel: [], wraith: [], grunt: [], brute: [] };
+  const pools = { drone: [], seeker: [], sentinel: [], wraith: [], grunt: [], brute: [], ripper: [], turret: [] };
 
   // ---- spawn queue / wave state
   const queue = [];
   let queueHead = 0, queueTimer = 0, waveActive = false;
   let frame = 0, errorLogged = false;
+
+  // V12 Phase C: the live Foundry Warden boss (non-pooled; at most one).  Cleared by teardown's
+  // onRemoved hook, which every removal path funnels through (abort, death compaction, clear()).
+  let activeWarden = null;
 
   // ---- dropship fleet + delivery schedule (ships are NOT enemies: no health, never in `list`)
   const ships = [], shipPool = [];
@@ -1538,6 +2746,9 @@ export function createEnemies(ctx) {
   }
   function recycle(e) {
     e.alive = false; e.spawned = false; e.warping = false;
+    e.dormant = false;                    // V10 belt-and-braces: dormancy never survives pooling
+    if (e.type === 'structure') return;   // V8 hit-proxy: no mesh, no pool — just drops from the list
+    if (e.type === 'warden') { e.teardown(); return; }   // V12 Phase C: non-pooled boss — full removal
     e.mesh.visible = false;
     e.unflash();
     pools[e.type].push(e);
@@ -1558,12 +2769,30 @@ export function createEnemies(ctx) {
 
   /** Alive enemies PLUS everything still queued/undelivered (warp queue, scheduled ships, walkers
    *  on board) — so the HUD "hostiles" readout and waveClear stay truthful from the moment a wave
-   *  is scheduled. */
+   *  is scheduled.  V8 structures are static objectives, not hostiles: they never count (a story
+   *  squad delivered by spawnShipSquad DOES count, both on board and after drop). */
   function aliveCount() {
     let n = queue.length - queueHead;
     for (let i = scheduleHead; i < shipSchedule.length; i++) n += shipSchedule[i].squad.length;
     for (let i = 0; i < ships.length; i++) n += ships[i].remaining();
-    for (let i = 0; i < list.length; i++) if (list[i].alive && list[i].spawned) n++;
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      if (e.alive && e.spawned && e.type !== 'structure') n++;
+    }
+    return n;
+  }
+
+  /** V10 §1: alive, spawned, NON-DORMANT, non-structure — the music-intensity feed (audio.js reads
+   *  `ctx.enemies?.threatCount?.()`), so a field of sleeping enemies keeps the calm mix.  The V12
+   *  Phase C Warden counts here (type 'warden', never dormant) — boss music stays hot.  Unlike
+   *  aliveCount it counts only materialised threats (nothing queued/undelivered) — aliveCount
+   *  itself is UNCHANGED, so survival's waveClear/HUD semantics are untouched. */
+  function threatCount() {
+    let n = 0;
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      if (e.alive && e.spawned && !e.dormant && e.type !== 'structure') n++;
+    }
     return n;
   }
 
@@ -1710,7 +2939,9 @@ export function createEnemies(ctx) {
     const walkers = [];
     for (let i = 0, g = 6 + 3 * n; i < g; i++) walkers.push('grunt');
     if (n >= 3) for (let i = 0, b = Math.floor(n / 2); i < b; i++) walkers.push('brute');
-    for (let i = walkers.length - 1; i > 0; i--) {          // shuffle brutes through the squads
+    // V14: rippers joined survival (amending the V3/V9 story-only note) — fast melee pressure from wave 2.
+    if (n >= 2) for (let i = 0, r = Math.min(2 + n, 12); i < r; i++) walkers.push('ripper');
+    for (let i = walkers.length - 1; i > 0; i--) {          // shuffle brutes/rippers through the squads
       const j = Math.floor(Math.random() * (i + 1));
       const t = walkers[i]; walkers[i] = walkers[j]; walkers[j] = t;
     }
@@ -1727,7 +2958,9 @@ export function createEnemies(ctx) {
     scheduleHead = 0; shipTimer = 0;
 
     // ---- rare specials: flyers cycle [drone, wraith, …] from wave 2, +1 sentinel every 5th wave,
-    // 35 % chance of a 3-seeker pack from wave 4.  (V3: no turrets — every enemy moves.)
+    // 35 % chance of a 3-seeker pack from wave 4.  (V3 survival rule holds: no turrets in ANY
+    // wave — every SURVIVAL enemy moves; the V12 story-only turret is never emitted here, exactly
+    // like the story-only ripper.)
     let droneN = 0, wraithN = 0, sentinelN = 0, seekerN = 0;
     if (n >= 2) {
       const m = 1 + Math.floor(n / 3);
@@ -1761,9 +2994,140 @@ export function createEnemies(ctx) {
     clearQueue();
     clearShips();               // dropships + delivery schedule too
     waveActive = false;
+    // V8: story enemies spawn outside startWave, so the wave fire-rate ramp must not leak into a
+    // story run from a previous survival session. Survival is unaffected — startWave always sets
+    // sys.wave and sys.fireMul before any wave enemy exists.
+    sys.wave = 0;
+    sys.fireMul = 1;
     for (let i = 0; i < list.length; i++) recycle(list[i]);
     list.length = 0;
     for (let i = 0; i < BOLT_POOL; i++) releaseBolt(bolts[i]);
+  }
+
+  // ================================================================ V8 story-mode API
+  // All three paths live fully OUTSIDE the wave system: they never touch queue/shipSchedule state
+  // or waveActive and never emit waveStart/waveClear (waveActive only ever becomes true inside
+  // startWave, which story mode never calls — and main runs clear() before every mode switch), so
+  // story squads cannot confuse survival's wave-clear logic and survival behaviour is unchanged.
+
+  /** Warp in ONE enemy at `pos` (normal warp fx + warp-in invulnerability window). Returns it.
+   *  V10 §1 opts { dormant = false, aggroRange = 38 }: a dormant enemy idles at its post (= pos)
+   *  until the player closes within aggroRange or it takes any damage (pack aggro chains within
+   *  15 m).  V12 Phase B opts.hpMul (default 1): multiplies max AND current hp at spawn so story
+   *  can field a beefier variant (e.g. the roaming "enforcer" sentinel) — nothing else changes
+   *  (score, speed, visuals and hit-flash behaviour stay the type's own).  Survival never passes
+   *  opts, and spawn() re-defaults post/dormant/aggroRange/maxHealth on every (re)spawn, so pooled
+   *  reuse can never leak dormancy or a multiplied hp bar into survival. */
+  function spawnAt(type, pos, { dormant = false, aggroRange = DORMANT_AGGRO, hpMul = 1 } = {}) {
+    if (!CTORS[type]) return null;
+    const e = acquire(type);
+    e.spawn(pos);
+    e.dormant = !!dormant;
+    e.aggroRange = aggroRange;
+    if (hpMul > 0 && hpMul !== 1) {          // applied after spawn(), like the dormancy opts above
+      e.maxHealth = e.def.hp * hpMul;
+      e.health = e.maxHealth;
+    }
+    list.push(e);
+    return e;
+  }
+
+  /** One dropship delivery outside the wave system: reuses the pooled ships and the normal
+   *  deliver() hatch path, so the squad counts in aliveCount() (on board and once dropped) and the
+   *  delivered enemies behave exactly like wave deliveries. `types` = e.g. ['grunt','grunt','brute'],
+   *  `landingSpot` = a world position the ship hovers over (story passes world.story.landingSpots). */
+  function spawnShipSquad(types, landingSpot) {
+    const ship = shipPool.pop() ?? new Dropship(sys);
+    ship.launch(landingSpot, Array.isArray(types) ? types.slice() : [types]);   // copy: launch keeps the array
+    ships.push(ship);
+  }
+
+  /** V8: static destructible objective — an invisible hit-proxy entry in `list` (world owns the
+   *  visuals).  It participates in every player-weapon path exactly like an enemy — enemies.raycast
+   *  (sphere test), damageRadius splash (seeker chains included), and the rail/plasma pierce loops in
+   *  weapons.js (they only read alive/warping/position/radius/takeDamage, all present here).  It
+   *  never thinks, moves or animates (update is a no-op), never drops pickups, is EXCLUDED from
+   *  aliveCount(), and is removed by clear() / the normal death compaction (recycle skips pooling).
+   *  Separation loops see it and softly repel enemies from its centre — harmless for a solid object.
+   *  takeDamage → enemyDamaged + onDamaged(hpFraction); at 0 hp → enemyKilled {scoreValue} (points
+   *  via main) + onDestroyed().  Death fx/audio are the caller's job (story stages them itself).
+   *  Pass `enterable: true` ONLY for a proxy the player can genuinely stand on/inside (bay/tower
+   *  scale) — raycast then ignores it while the ray origin is inside its sphere. */
+  function registerStructure({ position, radius, hp, scoreValue = 0, label = '', enterable = false, onDamaged = null, onDestroyed = null }) {
+    const s = {
+      id: ++sys.nextId,
+      type: 'structure',
+      label,
+      position: new THREE.Vector3().copy(position),
+      velocity: new THREE.Vector3(),           // stays zero — present for any shared path that peeks
+      radius,
+      enterable,                               // walk-on/walk-in proxy: raycast skips it when the ray
+                                               // starts inside its sphere (see raycast) — opt-in only
+      health: hp, maxHealth: hp,
+      scoreValue,
+      alive: true, spawned: true, warping: false,
+      mesh: null,                              // hit-proxy only — world owns the visuals
+      update() {},                             // static: no think/animate
+      takeDamage(amount, point = null) {
+        if (!this.alive || !(amount > 0)) return;
+        this.health -= amount;
+        const killed = this.health <= 0;
+        ctx.events.emit('enemyDamaged', { enemy: this, amount, point, killed });
+        try { onDamaged?.(Math.max(0, this.health) / this.maxHealth); } catch (err) { console.error('[enemies] structure onDamaged', err); }
+        if (killed) {
+          this.alive = false;                  // the death compaction drops it from `list` this frame
+          ctx.events.emit('enemyKilled', { enemy: this, position: this.position.clone(), scoreValue: this.scoreValue });
+          try { onDestroyed?.(); } catch (err) { console.error('[enemies] structure onDestroyed', err); }
+        }
+      },
+    };
+    list.push(s);
+    return s;
+  }
+
+  /** V12 Phase C: spawn the Foundry Warden boss in the arena at `center` (world.story.bossArena).
+   *  The boss rises out of the yard floor with heavy fx (the ~3 s assembly warning beforehand is
+   *  story's beat), then runs the binding three-weak-point fight — see the Warden class header.
+   *
+   *  - onPhase(n): fires at each phase START (n = 1 when the rise completes, then 2 and 3 after
+   *    each 2 s stagger).  Story hangs the per-phase dropship adds (P2: 3 rippers, P3: 3 rippers
+   *    + 1 grunt) and any boss-bar/IRIS beats off this.
+   *  - onDefeated(): fires once, after the collapse + staged-explosion sequence — story runs the
+   *    factory detonation + closer from here.
+   *  - returns { warden, abort }.  `warden` exposes read-only fight state for the HUD boss bar:
+   *    .weakPoint (the CURRENT phase's structure — label/health/maxHealth — or null between
+   *    phases), .phase (1–3), .state ('rise'|'fight'|'stagger'|'dying').  `abort()` silently
+   *    removes everything mid-fight (no fx/events/score; factory untouched) — death/abort resets.
+   *    enemies.clear() reaches the same teardown on its own, so mode switches stay safe either way.
+   *
+   *  The weak points are structures (excluded from aliveCount as ever); the Warden itself is a
+   *  normal `list` hostile, so it counts in aliveCount AND threatCount (boss music stays hot). */
+  function spawnWarden(opts = {}) {
+    // Accept both call shapes: { center, radius, ... } and { arena: { center, radius }, ... }.
+    const center = opts.center ?? opts.arena?.center ?? null;
+    const radius = opts.radius ?? opts.arena?.radius ?? 27.5;
+    const onPhase = opts.onPhase ?? null;
+    const onDefeated = opts.onDefeated ?? null;
+    if (!center) return null;
+    if (activeWarden) activeWarden.abortBoss();          // defensive: one boss at a time
+    const w = new Warden(sys);
+    w.spawn(center, true);                               // drop-mode spawn: no warp fx / invuln window
+    w.beginBoss({
+      center, radius, onPhase, onDefeated,
+      registerStructure,
+      onRemoved: (b) => { if (activeWarden === b) activeWarden = null; },
+    });
+    list.push(w);
+    activeWarden = w;
+    return {
+      warden: w,
+      abort: () => w.abortBoss(),
+      get position() { return w.position; },                       // collapse-fx anchor for story
+      hpFraction: () => {                                          // current weak-point hp for the boss bar
+        const s2 = w.weakPoint;
+        return s2 && s2.maxHealth ? Math.max(0, s2.health) / s2.maxHealth : 0;
+      },
+    };
   }
 
   /** Nearest alive enemy along `ray` (sphere test), or null. The returned object is SHARED and only
@@ -1773,6 +3137,14 @@ export function createEnemies(ctx) {
     for (let i = 0, n = list.length; i < n; i++) {
       const e = list[i];
       if (!e.alive || !e.spawned || e.warping) continue;
+      // ENTERABLE structure hit-proxies (walk-on/walk-in scale, e.g. a Control-Tower-style roof the
+      // player can stand on): when the ray starts inside one, intersectSphere would return the EXIT
+      // point and silently swallow every shot as structure damage — skip the proxy so fire passes
+      // through to real targets. Opt-in via registerStructure({ enterable: true }) ONLY: ordinary
+      // proxies (pylons, hives, fabricators, boss weak points) must still take point-blank hits —
+      // the old `radius > 2.2` heuristic wrongly no-sold hitscan against hives (hitR 2.4),
+      // fabricators (3.2) and pylons (2.6–3.4) at melee range.
+      if (e.type === 'structure' && e.enterable && ray.origin.distanceToSquared(e.position) < e.radius * e.radius) continue;
       _sphere.center.copy(e.position);
       _sphere.radius = e.radius;
       if (!ray.intersectSphere(_sphere, _hitPoint)) continue;
@@ -1795,7 +3167,13 @@ export function createEnemies(ctx) {
     startWave,
     clear,
     aliveCount,
+    threatCount,          // V10 §1: non-dormant hostiles (music-intensity feed)
     raycast,
     damageRadius: (center, radius, damage) => sys.damageRadius(center, radius, damage, null),
+    // V8 story-mode API (inert in survival — nothing calls these outside story mode)
+    spawnAt,
+    spawnShipSquad,
+    registerStructure,
+    spawnWarden,          // V12 Phase C: the Foundry Warden boss (story finale)
   };
 }

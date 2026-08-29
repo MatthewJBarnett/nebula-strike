@@ -1,6 +1,10 @@
 # Nebula Strike
 
-A Doom-style arena shooter in the browser — space station floating in a painted nebula, a jetpack, four weapons,
+A Doom-style shooter in the browser with two modes — **Survival** (endless dropship waves on Halcyon Station)
+and **Story: Basin Assault** (an open alien crater — destroy three shield pylons in any order across three themed
+regions, guided by your AI handler IRIS, then breach the camp and bring down the Foundry Warden boss; three lives
+per run, destroyable enemy hives, findable gun vendors, a scrolling compass, and a fog-of-war minimap (M expands it) — with a Skyrim-style compass, a fog-of-war minimap, and teleporter vendors along
+the route). A shooter — space station floating in a painted nebula, a jetpack, four weapons,
 and escalating waves of drones, seekers, sentinels, turrets and wraiths. Built with Three.js (r170, loaded from a CDN);
 everything else — level, enemies, weapons, particles, sky shader, HUD and all sound effects — is procedural. No build step.
 
@@ -15,8 +19,8 @@ python3 tools/serve.py 8765
 ```
 
 then open <http://127.0.0.1:8765/> in Chrome/Edge/Firefox/Safari and click **Click to launch**.
-The menu keeps your **top-5 high scores** (points/kills/wave, stored in the browser); you can quit to the
-menu from the pause and death screens.
+Pick **Survival** or **Story** from the menu. The menu keeps your **top-5 survival high scores** (points/kills/wave,
+stored in the browser); you can quit to the menu from the pause, death, and victory screens.
 (Any static server works, e.g. `npx serve .` — the game needs an internet connection the first time so the browser
 can fetch Three.js.)
 

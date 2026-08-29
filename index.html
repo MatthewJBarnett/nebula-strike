@@ -27,6 +27,7 @@
     font-size: 14px; letter-spacing:.08em; margin: 0 auto 26px; }
   .controls b { color: var(--cyan); font-weight:600; text-transform:uppercase; }
   .cta { font-size: 18px; letter-spacing:.3em; text-transform:uppercase; animation: pulse 1.6s ease-in-out infinite; }
+  #screen-paused .cta { margin-bottom: 26px; } /* V17 §2: controls grid follows; match start-screen block gap */
   @keyframes pulse { 0%,100%{opacity:.55} 50%{opacity:1} }
   .stats { display:flex; gap:34px; justify-content:center; margin: 10px 0 26px; }
   .stats div { font-size: 12px; letter-spacing:.3em; text-transform:uppercase; color:#9fb3c8; }
@@ -40,6 +41,9 @@
     background:rgba(0,240,255,.05); transition:background .15s ease, box-shadow .15s ease; }
   .menu-btn:hover { background:rgba(0,240,255,.14); box-shadow:0 0 18px rgba(0,240,255,.25); }
   .menu-btn + .menu-btn { margin-left:14px; }
+  .mode-btns { margin-top:6px; }
+  .mode-btns .menu-btn { min-width:230px; }
+  #screen-victory h2 { color:#b4ff3a; text-shadow:0 0 22px rgba(180,255,58,.5); }
   #scores-panel { display:none; }
   #screen-start.show-scores #scores-panel { display:block; }
   #screen-start.show-scores .controls, #screen-start.show-scores .cta,
@@ -70,9 +74,13 @@
       <b>Shift</b><span>Sprint · mid-air JET DASH</span>
       <b>1 – 4 / Wheel</b><span>Blaster · Scatter · Plasma · Arc Rail (hold to charge)</span>
       <b>E</b><span>Buy weapons &amp; ammo at wall stations</span>
+      <b>M</b><span>Expand the minimap</span>
       <b>Esc</b><span>Pause</span>
     </div>
-    <div class="cta">Click to launch</div>
+    <div class="mode-btns">
+      <div class="menu-btn" id="btn-survival">Survival</div>
+      <div class="menu-btn" id="btn-story">Story · Operation Foundry</div>
+    </div>
     <div class="menu-btn" id="btn-scores">High Scores</div>
     <div id="scores-panel">
       <div id="scores-list"></div>
@@ -82,6 +90,16 @@
   <div class="screen" id="screen-paused">
     <h2>Paused</h2>
     <div class="cta">Click to resume</div>
+    <div class="controls">
+      <b>W A S D</b><span>Move</span>
+      <b>Mouse</b><span>Look · LMB fire</span>
+      <b>Space</b><span>Jump · hold in air for JETPACK</span>
+      <b>Shift</b><span>Sprint · mid-air JET DASH</span>
+      <b>1 – 4 / Wheel</b><span>Blaster · Scatter · Plasma · Arc Rail (hold to charge)</span>
+      <b>E</b><span>Buy weapons &amp; ammo at wall stations</span>
+      <b>M</b><span>Expand the minimap</span>
+      <b>Esc</b><span>Pause</span>
+    </div>
     <div class="menu-btn" id="btn-quit">Quit to Menu</div>
   </div>
   <div class="screen" id="screen-dead">
@@ -93,6 +111,17 @@
     </div>
     <div class="cta">Click to redeploy</div>
     <div class="menu-btn" id="btn-menu">Main Menu</div>
+  </div>
+  <div class="screen" id="screen-victory">
+    <h2>Foundry Destroyed</h2>
+    <div class="sub">Mission Complete · Halcyon Sector Secured</div>
+    <div class="stats">
+      <div>Points<span id="stat-v-score">0</span></div>
+      <div>Kills<span id="stat-v-kills">0</span></div>
+      <div>Time<span id="stat-v-time">0:00</span></div>
+    </div>
+    <div class="cta">Click to return</div>
+    <div class="menu-btn" id="btn-victory-menu">Main Menu</div>
   </div>
 </div>
 <div id="err"></div>

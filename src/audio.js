@@ -388,13 +388,14 @@ export function createAudio(ctx) {
       return 0.4;
     } },
     dash: { level: 0.6, jitter: 0.07, build(t, out, p) {
-      // V5 jetpack air dash: punchy ~0.3 s air-whoosh — bandpassed noise sweeping DOWN
-      // (the air rushing past) over a bright leading edge, plus a soft low thump for the kick.
-      noise(out, t, { type: 'bandpass', f: 3800 * p, fEnd: 380, slide: 0.28, q: 1.3, g: 0.55, a: 0.008, hold: 0.03, r: 0.26 });
-      noise(out, t, { type: 'highpass', f: 3200, g: 0.25, r: 0.04 });                          // leading edge
-      noise(out, t + 0.02, { pink: true, type: 'lowpass', f: 1200 * p, fEnd: 200, slide: 0.25, g: 0.3, a: 0.01, r: 0.24 });
-      tone(out, t, { type: 'sine', f: 130 * p, fEnd: 48, slide: 0.16, g: 0.4, a: 0.005, r: 0.2 });   // soft thump
-      return 0.32;
+      // V13 §8 jetpack-thrust burst: ~0.3 s of the jet-loop character compressed into a punch.
+      // Pink-noise blast through a downward lowpass sweep (2.2k→500 Hz — the exhaust roar
+      // choking off) over a low sine/saw rumble thump. Rocket burst, not moving air.
+      noise(out, t, { pink: true, type: 'lowpass', f: 2200 * p, fEnd: 500, slide: 0.26, q: 1.1, g: 0.7, a: 0.006, hold: 0.05, r: 0.2 });
+      noise(out, t, { pink: true, type: 'lowpass', f: 800 * p, fEnd: 250, slide: 0.24, g: 0.35, a: 0.006, hold: 0.03, r: 0.18 }); // exhaust body
+      tone(out, t, { type: 'sine', f: 95 * p, fEnd: 38, slide: 0.14, g: 0.5, a: 0.004, r: 0.18 });   // rumble thump
+      tone(out, t, { type: 'sawtooth', f: 70 * p, fEnd: 30, slide: 0.2, g: 0.3, a: 0.004, hold: 0.04, r: 0.18, lp: 350, lpEnd: 150, lpSlide: 0.2 }); // saw growl
+      return 0.3;
     } },
     shieldLow: { level: 0.45, jitter: 0.0, build(t, out, p) {
       for (let i = 0; i < 2; i++) {
@@ -571,6 +572,140 @@ export function createAudio(ctx) {
       }
       noise(out, t + 0.3, { type: 'bandpass', f: 6000, q: 4, g: 0.12, a: 0.2, hold: 0.2, r: 0.6 });
       return 1.7;
+    } },
+
+    // --- story mode (V8) ------------------------------------------------------------------
+    aiChirp: { level: 0.28, jitter: 0.02, build(t, out, p) {
+      // Soft two-tone data blip announcing an IRIS transmission: low→high sine pair, gently
+      // rounded attacks, a whisper of filtered noise for the "radio" texture. Deliberately quiet.
+      tone(out, t, { type: 'sine', f: 1180 * p, g: 0.2, a: 0.012, hold: 0.045, r: 0.07 });
+      tone(out, t, { type: 'triangle', f: 590 * p, g: 0.07, a: 0.012, hold: 0.045, r: 0.06 });
+      tone(out, t + 0.09, { type: 'sine', f: 1760 * p, g: 0.18, a: 0.01, hold: 0.05, r: 0.12 });
+      tone(out, t + 0.09, { type: 'triangle', f: 880 * p, g: 0.06, a: 0.01, hold: 0.05, r: 0.1 });
+      noise(out, t, { type: 'bandpass', f: 4200, q: 5, g: 0.05, a: 0.02, hold: 0.12, r: 0.08 });
+      return 0.35;
+    } },
+    objective: { level: 0.6, jitter: 0.01, build(t, out, p) {
+      // Short bright confirmation sting: rising perfect-fifth pair (D6 → A6) in a plucky
+      // square/lowpass timbre with a sparkle tail — clearly different voicing and interval
+      // from 'kill' (three stacked sines on A/E) and shorter than 'pickupScore'.
+      tone(out, t, { type: 'square', f: 1174.66 * p, g: 0.16, a: 0.004, hold: 0.05, r: 0.12, lp: 3600 });
+      tone(out, t, { type: 'sine', f: 587.33 * p, g: 0.14, a: 0.004, hold: 0.05, r: 0.12 });
+      tone(out, t + 0.09, { type: 'square', f: 1760 * p, g: 0.18, a: 0.004, hold: 0.08, r: 0.3, lp: 4200 });
+      tone(out, t + 0.09, { type: 'sine', f: 880 * p, g: 0.16, a: 0.004, hold: 0.08, r: 0.3 });
+      tone(out, t + 0.09, { type: 'sine', f: 3520 * p, g: 0.05, a: 0.004, r: 0.25 });
+      noise(out, t + 0.11, { type: 'bandpass', f: 7000, fEnd: 9500, slide: 0.2, q: 6, g: 0.1, a: 0.02, hold: 0.04, r: 0.25 });
+      return 0.55;
+    } },
+    victory: { level: 0.75, jitter: 0.005, build(t, out, p) {
+      // ~2 s triumphant mini-fanfare for story completion, played by main over the music bed.
+      // Quick 4-note A-major arpeggio (A C# E A — the picardy lift out of the score's A minor,
+      // same tonal home as 'waveStart') in a brassy saw+sine stack, the top note held long,
+      // over a slow detuned pad swell and a soft drum hit + shimmer to crown it.
+      const notes = [440, 554.37, 659.25, 880];
+      for (let i = 0; i < 4; i++) {
+        const f = notes[i] * p, dt = i * 0.18, last = i === 3;
+        const hold = last ? 0.85 : 0.14, rel = last ? 0.9 : 0.22;
+        tone(out, t + dt, { type: 'sawtooth', f, g: last ? 0.22 : 0.16, a: 0.012, hold, r: rel, lp: 2600, q: 1 });
+        tone(out, t + dt, { type: 'sine', f: f * 0.5, g: last ? 0.18 : 0.13, a: 0.012, hold, r: rel });
+        tone(out, t + dt, { type: 'triangle', f: f * 1.004, g: 0.09, a: 0.012, hold, r: rel });
+      }
+      // Pad swell underneath: detuned saw pair on the root + fifth, slow attack, long release.
+      tone(out, t, { type: 'sawtooth', f: 220 * p, detune: -8, g: 0.09, a: 0.7, hold: 0.7, r: 0.8, lp: 1400 });
+      tone(out, t, { type: 'sawtooth', f: 220 * p, detune: 8, g: 0.09, a: 0.7, hold: 0.7, r: 0.8, lp: 1400 });
+      tone(out, t + 0.1, { type: 'sawtooth', f: 330 * p, detune: 6, g: 0.06, a: 0.8, hold: 0.6, r: 0.8, lp: 1600 });
+      // Downbeat thump + crowning shimmer on the held top note.
+      tone(out, t, { type: 'sine', f: 95 * p, fEnd: 34, slide: 0.3, g: 0.5, r: 0.4 });
+      noise(out, t + 0.54, { type: 'bandpass', f: 6500, q: 4, g: 0.12, a: 0.25, hold: 0.3, r: 0.7 });
+      return 2.2;
+    } },
+    alarm: { level: 0.5, jitter: 0.03, build(t, out, p) {
+      // Distant camp klaxon: two slow honk loops, heavily lowpassed so it sits far away.
+      // Each honk is a rough detuned saw/square pair bending slightly downward with a slow
+      // wobble, plus a sub layer; played positionally by story.js ({ pos: campCenter }).
+      for (let i = 0; i < 2; i++) {
+        const tt = t + i * 1.0;
+        const v = tone(out, tt, { type: 'sawtooth', f: 345 * p, fEnd: 300 * p, slide: 0.55, g: 0.3, a: 0.06, hold: 0.5, r: 0.18, lp: 820, q: 1.1 });
+        lfo(v.osc.frequency, tt, 9, 7, v.dur);
+        tone(out, tt, { type: 'square', f: 172 * p, fEnd: 150 * p, slide: 0.55, g: 0.18, a: 0.06, hold: 0.5, r: 0.18, lp: 520 });
+        tone(out, tt, { type: 'sine', f: 86 * p, g: 0.16, a: 0.08, hold: 0.48, r: 0.2 });
+      }
+      return 2.1;
+    } },
+
+    // --- basin defenses (V12 Phase B) -----------------------------------------------------
+    flakWarn: { level: 0.55, jitter: 0.02, build(t, out, p) {
+      // Urgent short double-beep: two fast piercing square/sine blips a minor third apart,
+      // bone-dry (no noise wash, tight releases) so it cuts through combat as a telegraph.
+      for (let i = 0; i < 2; i++) {
+        const tt = t + i * 0.11;
+        const f = (i === 0 ? 1560 : 1850) * p;
+        tone(out, tt, { type: 'square', f, g: 0.22, a: 0.003, hold: 0.055, r: 0.03, lp: 5200, q: 1 });
+        tone(out, tt, { type: 'sine', f, g: 0.18, a: 0.003, hold: 0.055, r: 0.035 });
+        tone(out, tt, { type: 'sine', f: f * 2, g: 0.05, a: 0.003, hold: 0.04, r: 0.03 });
+      }
+      return 0.24;
+    } },
+    flakFire: { level: 0.8, jitter: 0.07, build(t, out, p) {
+      // Sharp concussive flak burst: hard highpass crack + fast-collapsing bandpass boom and a
+      // tight sub thump. Shorter/snappier than 'explosion'; positional-capable ({ pos }).
+      noise(out, t, { type: 'highpass', f: 2200, g: 0.7, r: 0.04 });                            // crack
+      noise(out, t, { type: 'bandpass', f: 1900 * p, fEnd: 160, slide: 0.22, q: 1.1, g: 0.8, a: 0.004, hold: 0.02, r: 0.24 });
+      noise(out, t + 0.02, { pink: true, type: 'lowpass', f: 500, g: 0.35, a: 0.01, r: 0.3 });  // dust tail
+      tone(out, t, { type: 'sine', f: 150 * p, fEnd: 34, slide: 0.18, g: 0.7, a: 0.004, r: 0.24 });  // thump
+      return 0.38;
+    } },
+
+    // --- Foundry Warden boss (V12 Phase C) ------------------------------------------------
+    wardenRoar: { level: 0.9, jitter: 0.03, build(t, out, p) {
+      // Huge mechanical-organic roar ~1.2 s: three detuned saws bending down through their own
+      // slowly-closing lowpass (the "throat"), a growl LFO roughing up the fundamental, a
+      // square sub layer for chest weight, and a pink-noise breath/steam bed. Positional.
+      const D = 1.2;
+      const saws = [[62, -14], [63, 0], [64, 14]];                       // slight beating spread
+      for (let i = 0; i < 3; i++) {
+        const v = tone(out, t, { type: 'sawtooth', f: saws[i][0] * p, fEnd: 44 * p, slide: D, detune: saws[i][1],
+          g: 0.26, a: 0.08, hold: D - 0.45, r: 0.5, lp: 1300, lpEnd: 260, lpSlide: D, q: 1.3 });
+        lfo(v.osc.frequency, t, 13 + i * 2.5, 7, v.dur);                 // organic growl wobble
+      }
+      const s = tone(out, t, { type: 'square', f: 31 * p, fEnd: 24, slide: D, g: 0.3, a: 0.06, hold: D - 0.4, r: 0.5, lp: 300 });
+      lfo(s.osc.frequency, t, 9, 2.5, s.dur);
+      noise(out, t, { pink: true, type: 'lowpass', f: 700 * p, fEnd: 180, slide: D, q: 1.1, g: 0.4, a: 0.1, hold: D - 0.5, r: 0.5 });
+      noise(out, t + 0.04, { type: 'bandpass', f: 1900 * p, fEnd: 500, slide: D, q: 1.6, g: 0.15, a: 0.12, hold: D - 0.6, r: 0.45 });  // metallic hiss
+      return D + 0.4;
+    } },
+    wardenStomp: { level: 0.85, jitter: 0.06, build(t, out, p) {
+      // Deep footfall thud + metallic clank: hard sub drop and pink-noise ground slam, then a
+      // pair of inharmonic ringing partials a hair later — the armored foot ringing. Positional.
+      tone(out, t, { type: 'sine', f: 110 * p, fEnd: 24, slide: 0.28, g: 0.9, a: 0.004, r: 0.4 });     // sub thud
+      tone(out, t, { type: 'triangle', f: 62 * p, fEnd: 22, slide: 0.3, g: 0.45, a: 0.005, r: 0.35 });
+      noise(out, t, { pink: true, type: 'lowpass', f: 480, g: 0.6, a: 0.005, hold: 0.03, r: 0.3 });     // ground slam
+      noise(out, t, { type: 'highpass', f: 2600, g: 0.25, r: 0.03 });                                   // strike edge
+      const clank = [1244, 1870];                                                                       // inharmonic pair
+      for (let i = 0; i < 2; i++) {
+        const f = clank[i] * p;
+        const v = tone(out, t + 0.015 + i * 0.012, { type: 'sine', f, fEnd: f * 0.92, slide: 0.28, g: 0.14, a: 0.003, r: 0.26 });
+        lfo(v.osc.frequency, t, 11 + i * 5, f * 0.01, v.dur);
+      }
+      noise(out, t + 0.02, { type: 'bandpass', f: 3100, fEnd: 1100, slide: 0.2, q: 2.5, g: 0.18, a: 0.005, r: 0.18 });  // clank body
+      return 0.45;
+    } },
+    wardenBeam: { level: 0.6, jitter: 0.02, build(t, out, p) {
+      // Anti-hover lock: rising charge whine (~0.45 s) into a sustained electric crackle for the
+      // rest of ~1 s. Bright saw/sine sweep with a resonant opening lowpass says "locking on",
+      // then a high-Q bandpass noise sizzle + shimmering FM'd partial cut through the mix.
+      const C = 0.45, D = 1.0;
+      tone(out, t, { type: 'sawtooth', f: 420 * p, fEnd: 2600 * p, slide: C, g: 0.24, a: 0.06, hold: C - 0.06, r: 0.1,
+        lp: 1200, lpEnd: 5200, lpSlide: C, q: 4 });
+      tone(out, t, { type: 'sine', f: 840 * p, fEnd: 5200 * p, slide: C, g: 0.16, a: 0.1, hold: C - 0.1, r: 0.1 });
+      // Crackle: two high-Q noise bands sustained after the whine peaks.
+      noise(out, t + C - 0.05, { type: 'bandpass', f: 5200 * p, q: 7, g: 0.3, a: 0.03, hold: D - C - 0.15, r: 0.2 });
+      noise(out, t + C, { type: 'bandpass', f: 3000 * p, fEnd: 4200 * p, slide: D - C, q: 4, g: 0.2, a: 0.04, hold: D - C - 0.2, r: 0.2 });
+      const z = tone(out, t + C - 0.03, { type: 'sine', f: 4400 * p, g: 0.12, a: 0.02, hold: D - C - 0.1, r: 0.18 });
+      lfo(z.osc.frequency, t + C, 170, 420 * p, z.dur);                  // fast FM buzz = electric edge
+      const h = tone(out, t + C, { type: 'square', f: 110 * p, g: 0.1, a: 0.03, hold: D - C - 0.15, r: 0.18, lp: 600 });
+      lfo(h.osc.frequency, t + C, 55, 30, h.dur);                        // mains-hum rasp underneath
+      return D + 0.25;
     } },
   };
 
@@ -976,8 +1111,13 @@ export function createAudio(ctx) {
   function updateMusic(dt) {
     // Intensity: 0.15 menu / no hostiles, 0.5 in combat, 0.85 heavy (≥8 hostiles or wave ≥5),
     // +0.15 while badly hurt; floored at 0.2 while dead; rate-limited to ~0.3/s.
+    // V10: the combat/heavy tiers count THREATS — ctx.enemies?.threatCount?.() ?? aliveCount()
+    // (awake, non-structure hostiles) — so a field of dormant enemies keeps the calm mix.
     let target = 0.15;
-    const alive = (ctx.enemies && ctx.enemies.aliveCount) ? ctx.enemies.aliveCount() : 0;
+    const en = ctx.enemies;
+    const alive = en
+      ? (en.threatCount ? en.threatCount() : (en.aliveCount ? en.aliveCount() : 0))
+      : 0;
     if (alive >= 1) target = (alive >= 8 || (ctx.state && ctx.state.wave >= 5)) ? 0.85 : 0.5;
     const hp = ctx.player ? ctx.player.health : 100;
     if (hp > 0 && hp < 35) target += 0.15;

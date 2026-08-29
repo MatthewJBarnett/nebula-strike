@@ -82,7 +82,7 @@ export function createPlayer(ctx) {
     jetIntensity: 0,                      // 0..1 smoothed (extra, handy for weapons/HUD)
     radius: RADIUS, height: HEIGHT, eyeHeight: EYE_HEIGHT,
     get speed() { const v = P.velocity; return Math.sqrt(v.x * v.x + v.z * v.z); },
-    update, takeDamage, heal, addFuel, grantShield, grantFuelCap, reset, getAimRay,
+    update, takeDamage, heal, addFuel, grantShield, grantFuelCap, reset, revive, getAimRay,
   };
 
   // ----- private state -----
@@ -452,6 +452,24 @@ export function createPlayer(ctx) {
       }
     }
 
+    // ---- updrafts (V12 Basin Assault): rising columns give free vertical accel ----
+    // While airborne inside any world.updrafts column (horizontal dist < radius, feet below topY):
+    // upward accel `strength`, capped at the jet's vertical speed cap. Runs after the jet block so
+    // the two stack under the same JET_VY_CAP; costs no fuel. Inert when the array is absent/empty
+    // (survival's world exposes none) and outside story mode. Zero allocations — scalar math only.
+    const updrafts = ctx.world?.updrafts;
+    if (updrafts && updrafts.length > 0 && P.alive && !P.onGround && ctx.state?.mode === 'story') {
+      for (let i = 0, n = updrafts.length; i < n; i++) {
+        const u = updrafts[i];
+        if (!u) continue;
+        const ux = f.x - u.x, uz = f.z - u.z, ur = u.radius;
+        if (!(ux * ux + uz * uz < ur * ur)) continue;   // outside the column (or bad radius)
+        if (!(f.y < u.topY)) continue;                  // above the column top
+        if (v.y < JET_VY_CAP) v.y = Math.min(v.y + (u.strength ?? 22) * dt, JET_VY_CAP);
+        break;                                          // columns don't stack with each other
+      }
+    }
+
     // ---- jetpack air dash (V5): Shift PRESS while airborne only ----
     // Ground sprint keeps reading isDown above; a Shift held over from sprinting never dashes
     // (justPressed fires only on the frame the key goes down). Dashing does not touch the jet.
@@ -668,6 +686,33 @@ export function createPlayer(ctx) {
     camera.fov = FOV_BASE;
     camera.updateProjectionMatrix();
     updateCamera(0.016);                   // put the camera in place for the very first frame
+    ctx.audio?.setJet?.(0);
+    events.emit('playerRespawn');
+  }
+
+  // V13 §6 — respawn with lives remaining (story mode). Refills health/shield/fuel to their CURRENT
+  // maxima and repositions at the spawn, but KEEPS maxShield/maxFuel (purchases persist across lives)
+  // and touches no weapon state. Plays no sound itself — main.js owns the death/respawn messaging.
+  function revive() {
+    P.health = P.maxHealth;
+    P.shield = P.maxShield;                // refill to whatever capacity was bought (0 if none)
+    shieldCharging = false;
+    P.fuel = P.maxFuel;
+    P.alive = true;
+    P.velocity.set(0, 0, 0);
+    P.onGround = false; P.jetActive = false; P.sprinting = false; P.jetIntensity = 0;
+    jumpBuffer = 0; coyote = 0; justJumped = false;
+    jetCutoff = false; regenDelay = 0; sinceDamage = 999; padCooldown = 0;
+    deathT = 0;                            // clears the death slump (alive again → slump terms are 0)
+    dashCooldown = 0; dashFov = 0; dashRoll = 0;
+    bobPhase = 0; bobAmp = 0; dipY = 0; dipVel = 0; roll = 0; rollTarget = 0;
+    stepSmooth = 0; shakeAmp = 0; shakeYaw = 0; shakePitch = 0;
+    placeAtSpawn();                        // feet at ctx.world.playerSpawn, facing per spawn yaw
+    camera.rotation.order = 'YXZ';
+    fov = FOV_BASE;
+    camera.fov = FOV_BASE;
+    camera.updateProjectionMatrix();
+    updateCamera(0.016);                   // snap the camera cleanly out of the slump this frame
     ctx.audio?.setJet?.(0);
     events.emit('playerRespawn');
   }

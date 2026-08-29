@@ -568,3 +568,453 @@ still connect); at 20–40 m the concentrated core reliably lands 3–5 pellets 
   in the same step are not pierced), on life end, or below the floor. The 140/r 5.5 splash there may re-damage
   pierced enemies — intended payoff for lining up a shot.
 - Make the bolt read bigger to match: core scale 0.22 → 0.30 (halo scales with it).
+
+---
+
+# V8 ADDENDUM — STORY MODE "Operation Foundry" (binding — overrides conflicts)
+
+The existing game becomes **Survival** (unchanged). A new **Story** mode shares every mechanic (movement, jetpack,
+dash, weapons, shield, points, purchases) but replaces waves with a scripted mission across a new environment.
+`ctx.state.mode` is `'survival' | 'story'` (set by main.js before each run; default 'survival').
+Module creation order gains one entry at the END: … → weapons → **story**.
+
+## world.js — the story zone ("Foundry Approach"), built alongside the arena
+One scene, two zones: the survival arena stays at the origin; the story zone lives at **x ≈ +1400** (fog hides each
+from the other). Same colliders array, same raycast/pushOut (they scan everything). Story hop nodes are merged into
+`hopNodes`. New export `world.story`:
+```js
+story: {
+  spawn: Vector3,                    // story spawn (feet), west end of the zone
+  zoneMin: {x,z}, zoneMax: {x,z},    // bounds of the whole zone (minimap)
+  route: Vector3[],                  // ~8 breadcrumbs start → camp (ambush milestones)
+  landingSpots: Vector3[],           // ≥6 along the route, ≥3 inside the camp (dropship deliveries)
+  campCenter: Vector3, campRadius,   // the enemy camp
+  factoryTargets: [{ position, radius, label }],  // exactly 4: 'Assembly Bay A', 'Assembly Bay B',
+                                                  // 'Control Tower', 'Fusion Core'
+  mapFootprint: [{x, z, w, d}],      // axis-aligned walkable-top rects, story zone only (minimap)
+  destroyTarget(i),                  // intact visuals → wreckage (dark, broken, smoking emissives off)
+  resetFactory(),                    // restore all 4 intact (called on story restart)
+}
+```
+Also export `defaultSpawn` (a clone of the survival `playerSpawn`; main.js mutates `playerSpawn` per mode).
+Layout (west → east, ~450 m journey, verticality + dash/jet gaps): start plaza (vendor-free, safe) → 3–4 island
+hops (y 0–25, some gaps needing dash or jetpack) → **Waypoint Relay** (mid, safe ledge) → asteroid canyon →
+**Forward Post** → walled **enemy camp** (guard towers, red/orange enemy accents vs the cyan station style)
+containing the **Ship Factory**: a large industrial structure — two open assembly bays with part-built dropship
+hulls, a control tower, a glowing fusion core; each of the four `factoryTargets` sits on its visible substructure.
+All walkable tops have colliders; kill plane applies. Keep the zone < ~350 extra draw calls (merge aggressively).
+
+**Vendor teleporter cylinders** (replace wall panels in the story zone; the survival panels stay untouched):
+station entries appended to `buyStations`, each with `variant: 'cylinder'` and an added `onPurchased()` method.
+- Waypoint Relay: THREE gun cylinders (kind 'weapon', weaponIndex 1/2/3) grouped as a small tele-pad camp.
+- Forward Post: TWO support cylinders (kind 'shield' and kind 'fuel') — support sells at a DIFFERENT waypoint
+  than guns, per design.
+Visual: a glowing translucent tube (open top, additive), pedestal base ring, idle slow pulse; **`onPurchased()`
+materializes a small rotating holographic model of the bought item inside the tube** (scale-up + particles.warp)
+— "the teleporter spawns in the weapon". Labels float as the same CanvasTexture panels, smaller, above the tube.
+setLabel/radius (3.2)/positions per the existing station contract.
+
+## enemies.js — story spawning + destructible structures
+New public API (wave system untouched; story never calls startWave):
+```js
+spawnShipSquad(types, landingSpot)   // one dropship delivery OUTSIDE the wave system (no waveStart/waveClear;
+                                     // delivered enemies count in aliveCount and behave normally)
+spawnAt(type, pos)                   // warp-in one enemy at pos (returns it)
+registerStructure({ position, radius, hp, scoreValue, label, onDamaged, onDestroyed })
+```
+`registerStructure` creates a static type-`'structure'` entry in `list`: an invisible hit-proxy (no mesh of its
+own — world owns the visuals) with health; all weapons hit it via the existing raycast/splash/pierce paths;
+`takeDamage` emits `enemyDamaged` (call `onDamaged(hpFraction)`) and on death `enemyKilled` (with scoreValue,
+→ points via main) + `onDestroyed()`; structures never drop pickups, never think/move, are EXCLUDED from
+`aliveCount()`, and are cleared by `clear()` like everything else. Guard every AI loop that iterates `list`
+(separation, damageRadius chain, hud counts) against the new type where behaviour would be wrong.
+
+## story.js — NEW module, `createStory(ctx)`
+```js
+{ active, update(dt), begin(), abort(), waypoint(),   // waypoint(): Vector3|null — current objective for compass/minimap
+  objectives }                                        // [{ label, position, done }] — the 4 targets once revealed
+```
+Mission script (first mission, "Operation Foundry"):
+1. `begin()` (called by main after resets; player already at `world.story.spawn`): reset fog-of-war? (hud owns it),
+   `world.story.resetFactory()`, register the 4 structures (hp 900 each, scoreValue 500), pre-spawn camp guards
+   (5 grunts + 1 brute at camp posts via `spawnAt`, 1 drone patrol). IRIS briefing — 4 staggered
+   `hud.aiMessage(...)` lines (~3.5 s apart) explaining: enemy dropship factory at the far edge, destroy its four
+   marked systems; waypoint set. Objective phase A: "Reach the Foundry" — `waypoint()` = campCenter.
+2. En-route ambushes: when the player first passes 30 % / 55 % / 80 % of the route distance, `spawnShipSquad`
+   (4 grunts; the 80 % one 3 grunts + 1 brute) at the landing spot nearest AHEAD of the player, with an IRIS
+   warning line ("Contact — dropship inbound").
+3. Camp phase: on first entry (dist to campCenter < campRadius): IRIS line, objectives switch to the four targets
+   (`waypoint()` = nearest un-destroyed target). While ≥1 target lives: a factory ship delivers 3–4 grunts to a
+   camp landing spot every ~40 s (this is the fiction: the factory keeps making ships — audio 'alarm' the first
+   time). Structure damage feedback: at 66 %/33 % hp call `world`-agnostic fx (particles at the target) via
+   onDamaged; on destroy: `world.story.destroyTarget(i)`, staged triple `particles.explode`, 'structureDown'-style
+   audio (use 'explosionBig' + 'objective' sting), IRIS confirmation line.
+4. All four down → stop deliveries, IRIS victory lines (2), then after ~4 s emit `ctx.events.emit('storyComplete',
+   { score, kills, time })` — main handles the victory screen. `abort()` (quit/menu/new run) cancels timers and
+   forgets registered structures (enemies.clear() is done by main).
+No per-frame allocations; all timers in seconds via update(dt).
+
+## hud.js — compass, minimap, AI transmissions, victory + story readouts
+```js
+aiMessage(text, { duration = 5 } = {})   // "IRIS ▸ …" transmission chip (distinct styling, top-center-left),
+                                         // queued, plays audio 'aiChirp'
+setCompass(on) / setMinimap(on)          // main toggles per mode
+showVictory({ score, kills, time })      // #screen-victory overlay (markup exists in index.html)
+```
+- **Compass** (story only): top-center canvas strip (~620×36 CSS px): cardinal letters + 15° ticks scrolling with
+  camera yaw (N = −Z world); the objective chevron (magenta) at its bearing, clamped to the strip edges when
+  behind; subtle backing gradient. Redraw only when yaw/waypoint changed meaningfully (~0.5°).
+- **Minimap** (story only): ~168 px canvas, top-right (shift/hide the FPS readout in story mode): north-up
+  scrolling window (~240 m across) centered on the player; draws `world.story.mapFootprint` rects, objective
+  diamonds (clamped to the edge when outside), enemy blips (red, alive non-structure enemies within 60 m),
+  player arrow with facing. **Fog of war**: offscreen mask over `zoneMin..zoneMax` (~220² px), circles (r≈50 m)
+  stamped at the player position ≤4 Hz; unexplored areas near-black. Reset the mask on `gameStart`. Composite at
+  ≤5 Hz redraw; canvas ops only, no allocations in the loop.
+- Story readout: in story mode the top-left WAVE/HOSTILES block shows **TARGETS remaining / HOSTILES** instead of
+  wave (read `ctx.story.objectives`).
+- Victory screen behaves like the other overlays (`showVictory` fills `#stat-v-score/-kills/-time`, shows
+  `#screen-victory`), hidden by `hideOverlays()`.
+
+## audio.js — new sounds
+`aiChirp` (soft two-tone data blip), `objective` (short bright confirmation sting, distinct from 'kill'),
+`victory` (~2 s triumphant mini-fanfare, used by main on story completion), `alarm` (distant camp klaxon, ~2 loops).
+
+## weapons.js — one line
+After a successful purchase (weapon, ammo, shield, or fuel), call `station.onPurchased?.()` (optional hook; wall
+panels don't define it, cylinders do).
+
+## main.js / index.html — already implemented by the maintainer (do not edit)
+Menu gains SURVIVAL / STORY buttons (background click no longer launches from the menu); victory screen markup;
+startGame(mode) sets `state.mode`, mutates `world.playerSpawn` (story spawn vs `defaultSpawn`), skips waves and
+calls `story.begin()` in story mode, toggles compass/minimap; 'storyComplete' → phase 'victory' + showVictory +
+audio 'victory'; death in story redeploys the mission; high-score board records SURVIVAL runs only; quit paths
+call `story.abort()`.
+
+---
+
+# V9 ADDENDUM — story-mode iteration (binding — overrides conflicts, esp. parts of V8)
+
+## 1. Vendor holograms show BEFORE purchase (world.js)
+Cylinder stations always display the small rotating holographic model of what they sell, from creation — it is the
+advertisement. `onPurchased()` now: bright flash/particle pulse + the holo turns from ghostly (low opacity, station
+accent) to solid/energized. Reset to ghostly on the gameStart label-reset path.
+
+## 2. Factory target health bars (hud.js + story.js)
+`hud.showObjectiveHealth(label, frac)` — a boss-style bar top-center (just below the compass): target name +
+segmented bar + percent, pops on call, refreshes on every call, fades out 3 s after the last one. Story wires it:
+`onDamaged` of each structure calls it on EVERY hit (keep the existing 66/33 % fx pulses too). Memoized DOM writes.
+
+## 3. NEW story-only melee enemy: `ripper` (enemies.js)
+DEFS: `ripper: { radius 0.7, hp 40, score 75, color 0xff3355 crimson, speed 7 (fast walk), accel 10 }`.
+A Walker subclass: blade-armed rush-down mech (thin agile silhouette, twin glowing blade fins, hunched);
+**melee only** — no ranged fire: within 2.3 m it swipes (12 dmg to the player, 0.8 s cooldown, small forward lunge
++ blade flash fx; reuse existing sounds — e.g. 'dash' at low volume/pitch for the swipe whoosh, guarded).
+Mobility: primarily walking but hops platforms readily — per-type hop override: cooldown **2.5 s** (V3's ≥5 s rule
+is hereby amended for this type only), same HOP_VY/APEX clamps (still always weaker than the player's jetpack).
+NOT in any survival wave table — story.js spawns them explicitly. Everything else (drops, LOS, ledge guard,
+self-rescue, pooling) inherits from Walker.
+
+## 4. Story zone redesign — less linear, vendors spread out (world.js + story.js)
+Rebuild the route between the start plaza and the camp (camp + factory + targets stay as-is):
+- Start plaza → **encounter islands** (2 clusters) → **Shield cylinder** on its own waypoint islet placed right
+  AFTER the second encounter (the player should afford 1500 by then) → a **FORK**: HIGH ROAD (jet/dash island
+  chain, with the **Scatter cylinder** on a perch) and LOW ROAD (canyon floor route, with the **Plasma cylinder**
+  in a side alcove) — visibly parallel paths that REJOIN at the **Forward Post** (the **Jet-Tank cylinder** +
+  third encounter) → camp approach with the **Rail cylinder** on a flanking tower near the gate. Add 1–2 optional
+  side islets off the main flow (a vantage perch, a scenic dead-end) so the space reads open, not a corridor.
+  Purchase order along the flow: shield → scatter/plasma (player's choice of road) → jet tank → rail.
+- `world.story.route` = main-spine breadcrumbs through the rejoin points (used loosely); story progress switches to
+  **monotone distance-based progress**: `maxProgress = max(maxProgress, 1 − distToCamp/initialDist)` — branch-proof.
+- Keep hopNodes updated for the new islands; landingSpots re-placed for the new encounters (≥6 route + ≥3 camp).
+- story.js: ambushes now at maxProgress **0.25** (4 rippers), **0.45** (3 rippers + 3 grunts — right before the
+  shield islet; tuned +1 grunt so ≥90 % of runs afford the 1500-pt shield on arrival), **0.70** at the Forward Post (4 rippers + 1 brute). Camp guards: 4 rippers + 2 grunts + 1 brute
+  (rippers are THE common story enemy); factory deliveries: 3 rippers + 1 grunt per ship. Briefing/waypoint/victory
+  flow unchanged.
+
+## 5. Minimap rotates with the player (hud.js)
+The minimap window now rotates so the player's facing is UP (player arrow fixed pointing up); footprints,
+objectives, blips, and the fog mask sample all rotate through the same yaw transform (canvas translate/rotate —
+the fog mask itself stays world-aligned). North-up mode is gone. Edge-clamping of objective markers still works
+in the rotated frame.
+
+---
+
+# V10 ADDENDUM — pre-spawned proximity-aggro enemies + alien-planet story setting (binding)
+
+## 1. Dormant / proximity-aggro enemies (enemies.js + audio.js)
+`spawnAt(type, pos, opts)` gains `{ dormant = false, aggroRange = 38 }`. A dormant enemy:
+- Idles at its post (`post` = spawn pos): walkers stand/shuffle slowly within ~3 m of the post (slow leg cadence,
+  facing drifts); flyers loiter-hover near it. No pursuit, no firing, no hops, LOS sampling skipped (cheap).
+- WAKES when the player comes within `aggroRange` of it, or when it takes ANY damage. Waking also wakes every
+  dormant enemy within 15 m (pack aggro). Wake fx: brief emissive flare + a guarded existing sound
+  (e.g. 'seekerBeep' at low pitch/volume). Once awake it is a normal enemy forever (no de-aggro).
+- Survival never sets dormant — zero survival changes.
+New export `threatCount()`: alive, spawned, non-structure, NON-DORMANT count. **audio.js**: the music-intensity
+combat/heavy tiers read `ctx.enemies?.threatCount?.() ?? aliveCount()` so a field of sleeping enemies keeps the
+calm mix. (aliveCount itself is unchanged — survival waveClear/hud semantics untouched.)
+
+## 2. Story encounters are pre-spawned, not shipped (world.js + story.js)
+world.story additionally exports:
+- `encounterPosts: Vector3[][]` — 3 clusters of ≥5 posts each on the new terrain (route encounters)
+- `guardPosts: Vector3[]` — ≥7 posts inside the camp
+story.js `begin()`: REMOVE the three progress-triggered ambush dropships; instead pre-spawn dormant packs via
+`spawnAt(..., { dormant: true, aggroRange })`: cluster 1 = 4 rippers, cluster 2 = 3 rippers + 3 grunts,
+cluster 3 = 4 rippers + 1 brute (aggroRange 38); camp guards = 4 rippers + 2 grunts + 1 brute at guardPosts +
+the drone patrol (aggroRange 45). IRIS "contact" warning line fires ONCE per pack, on the first member waking
+(poll a dormant→awake transition per cluster in update; no new events needed). The in-camp factory ship
+deliveries STAY (they are reinforcements, not skippable ambushes). The progress metric may remain for flavor
+lines but no longer gates spawns.
+
+## 3. The story zone becomes an ALIEN PLANET (world.js — visual/level re-theme, same contracts)
+Re-theme "Foundry Approach" into a planet surface — all V8/V9 exported contracts keep their shapes (spawn, route,
+fork with high/low roads, vendor cylinder placements/order, landingSpots, campCenter/factoryTargets, mapFootprint,
+hopNodes, encounterPosts/guardPosts):
+- **Terrain instead of station platforms**: rocky mesas, buttes and plateaus (organic silhouettes — jittered
+  cylinder/dodecahedron stacks, layered strata tints), connected by natural rock arches, ridges and land bridges
+  across **deep canyons** — falling remains lethal (kill plane unchanged; add a faintly glowing haze/floor far
+  below ~y −38, emissive teal/green, purely decorative, that sells depth and masks the skybox under the horizon).
+- **Alien palette & flora**: terrain in muted violet/teal rock tones; bioluminescent accents — glowing mushroom
+  clusters, spore pods, crystal growths, luminous tendrils/grass tufts (instanced, cheap) in cyan/magenta/lime;
+  a handful of tall alien "trees". Distant non-walkable mesa silhouettes ring the playable space as a horizon.
+- The **enemy camp** re-grounds onto a broad mesa: keep the factory/targets/walls but they now sit on rock
+  (enemy red/orange contrast intact). Vendor cylinders sit on natural rock shelves along the same flow
+  (shield islet → fork guns → jet tank at the rejoin → rail at the gate).
+- Colliders stay axis-aligned boxes inset within the organic visuals (the established disc-collider technique);
+  every walkable top collidable; draw-call budget for the zone ≤ ~420 (instancing for flora). Survival arena
+  and the shared skybox untouched.
+
+---
+
+# V11 ADDENDUM — story-zone ground rebuild, camp overhaul, graphics pass (binding)
+
+## 1. Real ground: the zone becomes continuous terrain (world.js)
+- A walkable, collidable **canyon-floor layer** (y ≈ −12…−4, gently varied) spans the whole story zone beneath and
+  between the mesas. Falling off a mesa now LANDS you on real ground — the cost is the climb back (provide rock
+  ramps / stacked strata steps ≤ 0.55 m risers, and hop-friendly ledges, from the floor back up to every major
+  mesa group; add hopNodes on the floor and ramps so fallen walkers can pursue back up).
+- Lethal drops become the EXCEPTION: exactly 2–3 **deep chasms** that pierce the floor (one crossed by the route's
+  arch bridges at the fork so "falling is a risk" stays true there, one near the camp approach). Chasms are
+  clearly marked: emissive vent-glow rims, rising spark motes, darkness below. killY unchanged.
+- `mapFootprint` entries gain `level: 0` (floor) | `1` (mesa tops); **hud.js** shades floor rects darker so the
+  minimap reads the two heights.
+
+## 2. Collision integrity (world.js)
+Everything touchable is collidable: rock arches (band boxes), crystal spires, tree trunks, boulders, camp
+structures — audit every story-zone mesh a player can reach with jet+dash. Soft flora (mushroom caps, tufts,
+grass, spore pods) stays pass-through by design. Distant horizon mesas move out beyond plausible reach
+(≥ 250 m past zoneMin/zoneMax) and stay collider-free.
+
+## 3. Final area rebuilt (world.js — camp mesa)
+Replace the simplistic camp with a proper industrial complex (factoryTargets keep labels; positions may move —
+they are data-driven): perimeter wall with a gate + WALKABLE ramparts (stairs up), climbable guard towers, and
+the factory as a multi-tier structure: an assembly hall with the two bays (part-built dropship hulls under
+gantry frames), an elevated catwalk ring connecting bays → control tower (taller, with a bridge), pipe/conduit
+runs, 2–3 exhaust stacks with emissive heat glow, the fusion core recessed in a pylon pit, a cargo yard (crate
+stacks, a landing pad with one parked dropship prop), red/orange enemy lighting (≤ 6 modest PointLights).
+guardPosts/landingSpots/turret-free as before; verticality: ramparts/catwalks/towers are all playable ground.
+
+## 4. Graphics pass — story zone only (world.js; survival arena and sky untouched)
+The flat single-color look is the problem. Required techniques:
+- **Procedural CanvasTextures**: layered-noise rock texture with strata banding (used on all mesas/boulders with
+  sane per-mesh repeats), mottled alien-soil floor texture with faint luminous speckles, and a darker/rustier
+  metal-panel variant for the camp. sRGB color space, RepeatWrapping.
+- **Vertex variation**: per-rock tint jitter (vertex colors or per-mesh material color scalar), noised/displaced
+  silhouettes (keep colliders as inset AABBs), bevel-ish top edges on mesas; fake AO: darker strata toward bases
+  and crevices (gradient in the texture or a second darker band material).
+- **Denser detail scatter** (all InstancedMesh): pebbles/rubble, crystal shard clusters, glowing tuft patches —
+  denser near paths, sparse elsewhere; keep the zone's draw calls ≤ ~650 total.
+- **Zone atmosphere**: in `world.update`, lerp `scene.fog.color` (and optionally hemisphere tint) toward an
+  alien teal-green set while the player is in the story zone (x > ~700), back to the arena palette otherwise
+  (damped, cheap, exact restore in survival).
+Quality bar: judged from in-game screenshots — cohesive, textured, painterly; no flat untextured slabs.
+
+---
+
+# V12 ADDENDUM — STORY REDESIGN "Basin Assault" (binding; supersedes the V8–V11 story MISSION structure;
+# survival mode and all shared mechanics stay untouched. Built in three phases — each task states its phase.)
+
+## Mission structure (the whole picture)
+Open crater basin. Spawn on the west rim overlook — the whole basin and the shielded Foundry camp (far east) are
+visible from spawn. **Three shield pylons** in three themed regions must be destroyed IN ANY ORDER; while any pylon
+lives, an impassable energy barrier surrounds the camp. When all three fall, the barrier drops, the player enters
+the camp, and the factory assembles its final product: **the Foundry Warden**, a three-phase boss. Warden dies →
+factory goes up in a staged detonation → victory. Death = full mission restart (unchanged). The four V8 factory
+targets are RETIRED as objectives (the camp buildings remain as scenery/cover; the Warden is the finale).
+Flight doctrine: free, joyful flying for TRAVERSAL across the open basin (updrafts, pad launch lines); each
+OBJECTIVE forces its region's combat style via defenses (below). No global flight nerfs. No storm ceilings or
+invisible kill fields — every danger is visible and attackable.
+
+## The basin (world.js — Phase A)
+Zone footprint widens: x ≈ 1150–1700, z ≈ −220…+220 (update zoneMin/zoneMax, bounds, mapFootprint, hopNodes,
+landingSpots, posts). Continuous walkable basin floor (V11 rules: falls land, only marked chasms kill — keep ≤2,
+clearly vented). Landmarks and color-coding are mandatory: the camp glow always visible, each region has a
+distinct bioluminescent hue.
+- **West rim overlook (spawn)**: high shelf (~y 26) with ramps + a jump-pad line down; full-basin vista.
+- **Spire field (NORTH, z −80…−200, lime/cyan hue)**: rock pinnacles up to ~y 45, **updrafts** (see player) and
+  pad launch lines — the open-flight playground. Pylon A on the tallest pinnacle summit.
+- **Canyon warren (SOUTH, z +80…+220, magenta hue)**: winding low canyons; a **pylon building** — an enemy
+  structure whose only access is a ground **tunnel** (interior ceiling ≤ 3.2 m: jets are useless inside); Pylon B
+  stands in its inner chamber. Interior needs cover, 2–3 rooms, and lighting.
+- **Wreck field (WEST-CENTER, x 1200–1350 / z −40…+60, orange/gold hue)**: crashed capital-ship wreck + dropship
+  graveyard, dense cover; Pylon C inside a hull breach with a clear arena floor around it (lockdown fight, Phase B).
+- **Open center**: rolling floor, scattered mesas, free flight, sight lines to everything.
+- **Camp (EAST, on its mesa)**: keep the V11 fortress/factory scenery; clear a large BOSS ARENA yard (~55 m
+  across, mostly flat, some cover blocks, no chasms). **Camp barrier**: a visually shimmering energy wall ringing
+  the camp (segmented tall AABB wall colliders + an additive shield shader look, subtle scroll); world exposes
+  `setCampBarrier(on)` (colliders + visuals toggle together; ON by default, reset by resetFactory-equivalent).
+- **Pylons**: ONE shared obelisk design (tall tapered monolith, rotating emitter rings, humming glow) with
+  region-tinted variants and different mountings. World exposes `story.pylons: [{ position, radius, label,
+  region }]` ×3 plus `destroyPylon(i)` (wreck/extinguish visuals) and reset. Pylon hp/structure wiring is
+  story.js's job via registerStructure (hp ≈ 1200 each).
+- **Vendors relocate** (cylinders, same station system): Shield — center-west crossroads (reachable in ~60 s);
+  Scatter — spire-field edge; Plasma — warren mouth; Jet Tank — center crossroads; Rail — camp approach.
+- **Defense installations (Phase B geometry may be stubbed in A, finished in B)**: 2 **AA batteries** (radar-dish
+  flak towers, hp 600): one covering the spire field, one the camp approach; world exposes their zone data
+  `{ position, radius, label }`. 3 **seeker nests** (organic-metal pod clusters, hp 300) in the wreck field.
+  Visuals must telegraph function (dish sweep, nest pulsing).
+- **Updrafts**: `world.updrafts: [{ x, z, radius, topY, strength }]` (≥4 in the spire field / center), with rising
+  mote particles so they're visible.
+
+## player.js (Phase A, small)
+While airborne inside an updraft column (horizontal dist < radius, feet.y < topY): apply upward accel `strength`
+(≈ 22 m/s², caps at the jet's vertical speed cap; stacks with jet but never exceeds the cap; no fuel cost).
+
+## hud.js (Phase A)
+- **M-key expanded minimap**: `justPressed('KeyM')` toggles (handled inside hud, story mode only): normal 168 px
+  corner ↔ expanded ~440 px centered panel with a wider window (~520 m across), same fog/rotation/marker logic
+  (shared code path, different size/scale params). Esc/pause/quit collapse it. Add M to the index.html controls
+  list (maintainer note: already done — do not edit index.html).
+- **Multi-objective compass & minimap**: show ALL live pylons (region-tinted chevrons/diamonds) simultaneously
+  plus the camp marker; done pylons drop off. `story.objectives` remains the data source (now the pylons, then
+  the Warden phase objective).
+- Boss bar (Phase C): reuse showObjectiveHealth with a wider "WARDEN" variant driven by story.
+
+## story.js (Phase A core; B/C hooks noted)
+Full mission rewrite: briefing (IRIS: barrier, three pylons, any order — keep it terse); register the 3 pylons as
+structures (hp 1200, score 400 each) with waypoints = all three live pylons (waypoint() returns the NEAREST live
+one; objectives lists all); pylon destroyed → IRIS line + `world.story.destroyPylon(i)` + fx + barrier status
+line; all three down → `world.setCampBarrier(false)`, IRIS "barrier down — get inside", waypoint = camp; player
+crosses into the camp → PHASE A PLACEHOLDER: victory (storyComplete) — replaced in Phase C by the Warden fight.
+Guards: dormant packs at each pylon + region patrol posts (use encounterPosts-style tables from world); camp
+garrison as before. Dropship patrol pressure escalates per pylon destroyed (+1 squad frequency step; Phase B adds
+the roaming enforcer). Restart/abort must reset the barrier, pylons, and everything else cleanly.
+
+## Phase B (defenses — separate tasks later): AA flak zones (warning beeps ~1 s → flak bursts ~12 dmg/0.7 s vs
+airborne players above ~4 m inside the radius, stops when the battery dies), seeker nests (sustained airborne
+player in the wreck field → nest launches seekers, ≤3 alive per nest), wreck-pylon lockdown dome (entering the
+arena seals it — segmented wall colliders + visual — until its guard waves die), **Turret enemy returns as a
+STORY-ONLY spawnable** (the V3 "all enemies move" rule is survival-only per the design owner; resurrect the class,
+story spawns them at AA/camp posts), escalating patrols.
+## Phase C (finale): the Foundry Warden — giant walker boss (~6 m), three weak-point phases via registerStructure
+(leg armor → back thrusters → core), arm-cannon volleys, stomp shockwave, charge, jet-hop slam (phase 2), and an
+ANTI-HOVER tracking beam (locks onto players airborne > ~1 s in the arena, ramping damage — grounded play is
+safe from it); dropship adds per phase; staged factory detonation on death → victory. Boss audio suite.
+
+---
+
+# V13 ADDENDUM — Basin Assault iteration 2 (binding; overrides V12 where they conflict)
+
+## 1. Flak is DEAD; turrets are the anti-air (story.js + world.js)
+Remove the AA flak auto-damage system entirely (lock-on, bursts, setFlakWarning usage, 'flakWarn'/'flakFire' calls —
+audio defs may remain unused). The AA battery structures and their zones are RETIRED: world removes the battery
+rigs (reuse the towers as plain turret perches). Anti-air/area pressure now comes from TURRET enemies firing their
+normal dodgeable bolts: pre-placed (dormant) from mission start at ~7 posts — the two former AA towers, the camp
+walls/towers, and one per pylon approach. Turrets NEVER respawn: once destroyed they are gone for the whole run
+(including across lives, §6). hud.setFlakWarning may remain but must never be called.
+
+## 2. Hives are the spawner mechanic (world.js + story.js)
+Dropship patrols, escalation deliveries, and boss dropship adds are ALL RETIRED (the dropship code stays for
+survival). Instead, destroyable SPAWNER structures (registerStructure, health bars, IRIS-telegraphed):
+- **Melee hives** (current nest look; hp 300, score 200): ~7 scattered across the whole basin — near routes,
+  pylon approaches, the wreck field. While alive and the player is within ~55 m: spawn 1 ripper every ~7 s
+  (≤3 of its rippers alive at once, spawned AWAKE).
+- **Seeker hives** (hp 300, score 250): 3, ONLY in the camp/boss area, VISUALLY DISTINCT from melee hives
+  (taller chimney-like pods, different hue/silhouette, airborne motes). Same logic but spawn seekers
+  (≤2 alive each, every ~8 s) while the player is in the camp.
+- **Fabricator pylons** (hp 500, score 300): 2, in the camp, visually distinct from the SHIELD pylons (squat
+  industrial spawner rigs on the factory aprons): spawn 1 grunt every ~9 s (≤2 alive each) while the player is
+  in the camp. In the main area ONLY hives/fabricators spawn enemies — during the Warden fight they ARE the add
+  mechanic (destroying them quiets the arena; the Warden itself gains no other adds).
+Enforcer (post-2nd-pylon sentinel) stays. Pre-placed dormant packs stay.
+
+## 3. Lockdown dome: REMOVED (V13.1 design-owner decision — world.js + story.js)
+The wreck-pylon shield dome is cut entirely (it was glitchy): world DELETES setLockdown, the wall colliders, and
+the dome visuals. The wreck pylon keeps its two-wave guard AMBUSH as a plain trigger (player within ~20 m of the
+pylon → wave 1: 4 rippers + 1 brute, awake; wave 1 dead → wave 2: 5 rippers; once per run) — no walls, no dome,
+the player may retreat freely.
+
+## 4. Vendor placement rework (world.js)
+- **Shield** and **Jet Tank** cylinders move NEAR THE SPAWN overlook (on the descent path / first floor shelf —
+  visible from the pad line down).
+- Gun cylinders become FINDABLE rewards near the pylons (tucked but discoverable — behind/beside, on a ledge,
+  marked by their glow): **Scatter at the warren tunnel ENTRANCE area** (before going in), **Plasma** in the
+  wreck field near Pylon C's approach, **Rail** on the spire-field flank near Pylon A / camp approach.
+
+## 5. The tunnel becomes a mountain (world.js)
+The warren pylon building is re-themed and enlarged: a proper MOUNTAIN/HILL massif (organic rock, part of the
+southern canyon wall) with the tunnel bored into it: wider/taller bore (~4.5 m wide, ~3.6 m ceiling — still no
+real flying), a larger interior: 3–4 chambers over ~40+ m of path with cover, glow flora veins, and the pylon in
+a tall terminal chamber (ceiling can open into a small skylight shaft — no exterior access, light only).
+Exterior reads as a mountain, not a box. Interior posts/hopNodes updated.
+
+## 6. THREE LIVES (main.js — maintainer — plus small player.js/hud.js tasks)
+Story mode only: `state.lives` starts at 3. Death with lives remaining: big overlay beat (~3 s, hud message
+"SIGNAL LOST — n LIVES REMAINING"), then AUTO-respawn: `player.revive()` (NEW small player.js API: refill
+health/shield-to-max/fuel, clear velocity/jet state, reposition at world.playerSpawn, emit 'playerRespawn' —
+KEEPS maxShield/maxFuel/weapons), `state.score = 0` (points lost), world state persists (enemies, destroyed
+things, hives, turrets, purchases all stay as they are). Third death → the normal dead screen → redeploy = full
+mission restart (lives back to 3). hud.js: a small LIVES pip row (▮▮▮) beside the health bar, story only.
+Survival is untouched (single death, unchanged).
+
+## 7. IRIS chip moves to TOP-CENTER (hud.js)
+Directly under the compass strip (stacking above/with the objective/boss bars without overlap — define a fixed
+vertical stack order: compass → IRIS chip → objective/boss bar).
+
+## 8. Dash sound rework (audio.js)
+Replace 'dash' with a JETPACK-THRUST burst: ~0.3 s of the jet-loop character compressed into a punch — filtered
+pink-noise blast (lowpass sweep 2.2k→500 Hz) over a low sine/saw rumble thump, fast attack, tight release. It
+should sound like a rocket burst, not moving air. Same conventions (cap, ramps, jitter).
+
+## V14 mini-addendum
+- The AA battery system is fully retired (already covered by V13 §1; towers remain as plain perches).
+- **Rippers join SURVIVAL waves** (amending V3/V9's story-only note): wave n ≥ 2 adds `min(2 + n, 12)` rippers,
+  delivered by the same dropships (shuffled through the squads like brutes). Everything else unchanged.
+
+## V16.2 mini-addendum — minimap spawner rings honor fog of war
+- The hive/fabricator rings added in V16.1 draw only where the fog mask has been revealed: `drawMinimap`
+  samples a cached copy of the mask pixels (`fogRevealedAt(wx, wz)`, refreshed at most once per fog stamp,
+  never per frame) and skips any spawner whose world position is still under fog (alpha ≥ 140).
+- Vendors, objective diamonds, and the camp ring keep their always-visible above-fog behavior — only
+  spawner rings are gated. Destroyed spawners still drop off immediately (alive-list read is unchanged).
+
+## V17 addendum — survival minimap + pause-screen controls
+
+### 1. Minimap in survival (amends V8's story-only minimap)
+The rotating fog-of-war minimap — M-key expand included — runs in BOTH modes. The compass strip stays
+story-only (it exists to point at story objectives).
+
+- **world.js** exports a `survival` object mirroring the story map contract:
+  `survival: { zoneMin: {x,z}, zoneMax: {x,z}, mapFootprint }` covering the survival arena
+  (soft enemy bounds are ±110 m; use zoneMin (-120,-120) / zoneMax (120,120)). `mapFootprint`
+  uses the exact story rect convention — `{x, z}` = MIN corner, `w/d` = extents, `level` 0|1 —
+  derived from the ACTUAL constructed geometry (the `platforms` array entries carry `{x, y, z, r}`;
+  a disc of radius r becomes its bounding square). Include the hub main deck, the satellite
+  platforms, and any other large walkable decks. `level`: platform top y < 15 → 0 (darker),
+  else 1 (brighter) — elevation reads at a glance, same as the story mesa convention.
+- **hud.js**: the mask bounds (`ensureMask`) and the footprint source in `drawMinimap` select by
+  `ctx.state?.mode` — story → `world.story`, anything else → `world.survival`. The fog mask must
+  fully reset when the active zone changes (a mask-dimension change already calls `resetFog`;
+  also reset when `maskMinX/maskMinZ` move so equal-sized zones can never leak fog). The M-key
+  expand gate drops its `mode === 'story'` check (any mode, while playing, minimap on).
+  Objective diamonds, the waypoint emphasis, and the gold camp ring draw ONLY in story mode.
+  Vendor dots drop the cylinder-only variant filter so survival wall stations show — the existing
+  130 m gate already excludes the other zone's stations. Enemy blips, spawner rings (fog-gated),
+  north tag and player arrow are already mode-agnostic and stay unchanged.
+- **main.js**: `hud.setMinimap(true)` for both modes (the menu/quit off-path stays as is);
+  `setCompass` keeps its story gate.
+- **index.html**: the start-screen controls line for M drops its "(story)" qualifier.
+
+### 2. Pause screen shows the controls
+`#screen-paused` shows the same `.controls` grid as the start screen — identical markup and
+classes, placed between the "Click to resume" line and the Quit button. Duplicated static markup
+is fine (no build step); keep the two lists content-identical.

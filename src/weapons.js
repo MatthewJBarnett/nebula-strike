@@ -877,6 +877,7 @@ export function createWeapons(ctx) {
         ctx.audio?.play?.('purchase', { volume: 0.9 });
         ctx.events.emit('purchase', { cost: w.price, weapon: w, kind: 'weapon' });
         st.setLabel?.(`${w.name.toUpperCase()} AMMO +${w.ammoBuyRounds}`, `${w.ammoPrice} PTS`);
+        st.onPurchased?.();             // optional station hook (V8 vendor cylinders)
         switchTo(list.indexOf(w));      // raise the new gun immediately
       } else {
         ctx.audio?.play?.('denied', { volume: 0.8 });
@@ -887,6 +888,7 @@ export function createWeapons(ctx) {
         w.ammo = Math.min(w.maxAmmo, w.ammo + w.ammoBuyRounds);
         ctx.audio?.play?.('purchase', { volume: 0.9 });
         ctx.events.emit('purchase', { cost: w.ammoPrice, weapon: w, kind: 'ammo' });
+        st.onPurchased?.();             // optional station hook (V8 vendor cylinders)
       } else {
         ctx.audio?.play?.('denied', { volume: 0.8 });
         ctx.hud?.denyPrompt?.();
@@ -908,6 +910,7 @@ export function createWeapons(ctx) {
       ctx.audio?.play?.('purchase', { volume: 0.9 });
       ctx.events.emit('purchase', { cost, kind: 'shield' });
       setShieldLabel(st);               // advance to the upgrade offer (or MAX)
+      st.onPurchased?.();               // optional station hook (V8 vendor cylinders)
     } else {
       ctx.audio?.play?.('denied', { volume: 0.8 });
       ctx.hud?.denyPrompt?.();
@@ -926,6 +929,7 @@ export function createWeapons(ctx) {
       ctx.audio?.play?.('purchase', { volume: 0.9 });
       ctx.events.emit('purchase', { cost: FUEL_UPGRADE_PRICE, kind: 'fuel' });
       setFuelLabel(st);                 // advance to the next offer (or MAX)
+      st.onPurchased?.();               // optional station hook (V8 vendor cylinders)
     } else {
       ctx.audio?.play?.('denied', { volume: 0.8 });
       ctx.hud?.denyPrompt?.();
@@ -1013,6 +1017,7 @@ export function createWeapons(ctx) {
     // Once the death slump has carried the gun off-screen, hide it so it can't reappear behind the
     // game-over attract orbit (reset() / 'gameStart' restore it on retry).
     if (!alive && deathDrop < -0.45) rig.visible = false;
+    else if (alive && !rig.visible && ctx.state?.phase === 'playing') rig.visible = true;   // V13 lives: revive restores the gun
     const idleY = Math.sin(time * 1.7) * 0.0025;
 
     rig.position.set(
